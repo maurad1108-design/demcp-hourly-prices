@@ -40,7 +40,8 @@ def _fetch_coingecko(symbol, hours):
             "c": p, "v": round(vols.get(t, 0)), "o": None, "h": None, "l": None
         })
     seen = {}
-    for c in out: seen.setdefault(c["iso"], c)
+    for c in out:
+        seen.setdefault(c["iso"], c)
     return list(seen.values())[-hours:]
 
 def _fetch(symbol, hours, quote="USD"):
@@ -48,11 +49,10 @@ def _fetch(symbol, hours, quote="USD"):
     now = time.time()
     if key in CACHE and now - CACHE[key][0] < CACHE_TTL:
         return CACHE[key][1]
-    err = None
+    out = None
     try:
         out = _fetch_binance(symbol, hours)
-    except Exception as e:
-        err = str(e)[:120]
+    except Exception:
         out = None
     if not out:
         out = _fetch_coingecko(symbol, hours)
@@ -84,12 +84,15 @@ def get_hourly_batch(symbols: str, hours: int = 720) -> dict:
     return {"hours": _clamp(hours), "batch": out}
 
 def _rsi(closes, n=14):
-    if len(closes) < n + 1: return None
+    if len(closes) < n + 1:
+        return None
     g = l = 0
     for i in range(1, n + 1):
         d = closes[i] - closes[i - 1]
-        if d > 0: g += d
-        else: l -= d
+        if d > 0:
+            g += d
+        else:
+            l -= d
     ag, al = g / n, l / n
     for i in range(n + 1, len(closes)):
         d = closes[i] - closes[i - 1]
@@ -98,12 +101,14 @@ def _rsi(closes, n=14):
     return round(100 - 100 / (1 + (100 if al == 0 else ag / al)), 1)
 
 def _macd(closes):
-    if len(closes) < 35: return None
+    if len(closes) < 35:
+        return None
     ka, kb = 2 / 13, 2 / 27
     a = b = closes[0]
     lines = []
     for c in closes:
-        a = c * ka + a * (1 - ka); b = c * kB_placeholder if False else c * kb + b * (1 - kb)
+        a = c * ka + a * (1 - ka)
+        b = c * kb + b * (1 - kb)
         lines.append(a - b)
     ks = 2 / 10
     s = lines[0]
@@ -164,10 +169,12 @@ def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYP
     for s in [x.strip() for x in check.split(",") if x.strip()][:20]:
         try:
             c = _fetch(s, 48)
+            src = "coingecko"
             try:
-                _fetch_binance(s, 48); src = "binance"
+                _fetch_binance(s, 48)
+                src = "binance"
             except Exception:
-                src = "coingecko"
+                pass
             out[s.upper()] = {"ok": True, "source": src, "last": c[-1]["iso"] if c else None}
         except Exception as e:
             out[s.upper()] = {"ok": False, "error": str(e)[:80]}
