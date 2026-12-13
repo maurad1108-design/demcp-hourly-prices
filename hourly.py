@@ -312,6 +312,166 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
     except Exception as e:
         return {"error": f"{symbol}: {str(e)[:150]} ; paire {symbol.upper()}USDT inexistante sur Binance ou repli non disponible"}
 
+UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
+
+
+@mcp.tool()
+def get_signals(timeframe: str = "1h") -> dict:
+    """Scan du wallet d'essai : signaux d'entree de la regle active sur l'univers de 39 tokens fiables.
+    timeframe='1h' (regle baissiere) : RSI 14 h < 25 ET histogramme MACD en hausse ; renvoie le prix limite -1 %.
+    timeframe='1d' (entree haussiere) : RSI 14 j entre 40 et 50, prix > EMA 200 j, stochastique 14 j < 30.
+    Les tokens en erreur (debit, paire inexistante) sont listes a part, jamais silencieux."""
+    out = []
+    errors = []
+    for sym in UNIVERSE:
+        try:
+            if timeframe == "1d":
+                c = _fetch_binance(sym, 260, interval="1d")
+                closes = [x["c"] for x in c]
+                r = _rsi(closes)
+                st = _stoch_k(c)
+                k = 2 / 201
+                e = closes[0]
+                for cl in closes:
+                    e = cl * k + e * (1 - k)
+                if r is not None and 40 <= r <= 50 and closes[-1] > e and st is not None and st < 30:
+                    out.append({"symbol": sym, "close": closes[-1], "rsi14d": r,
+                                "stoch14d": st, "at": c[-1]["iso"]})
+            else:
+                c = _fetch_binance(sym, 120)
+                closes = [x["c"] for x in c]
+                r = _rsi(closes)
+                h = _macd_hist(closes)
+                if r is not None and r < 25 and h and h["hist_rising"]:
+                    out.append({"symbol": sym, "close": closes[-1], "rsi14h": r,
+                                "hist": h["hist"],
+                                "limit_price": round(closes[-1] * 0.99, 8),
+                                "at": c[-1]["iso"]})
+        except Exception as e:
+            errors.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.15)
+    return {"timeframe": timeframe, "signals": out, "errors": errors[:8],
+            "scanned": len(UNIVERSE)}
+
+
+@mcp.tool()
+def get_position_status(symbol: str, rule: str = "bear", entry_price: float = 0.0, entry_iso: str = "") -> dict:
+    """Statut de sortie d'une position ouverte, calcule cote serveur (fonction sans etat :
+    l'entree reste dans le journal du wallet).
+    rule='bear' : sortie si RSI 14 h > 65, stop -10 %, plafond 72 h.
+    rule='bull' : sortie si RSI 14 j > 70, stop -10 %, plafond 10 jours (240 h).
+    Inclut le basculement du regime journalier BTC (cloture sous l'EMA 200 j).
+    entry_iso au format 'YYYY-MM-DDThh' ou 'YYYY-MM-DD'."""
+    sym = symbol.upper()
+    t0 = None
+    try:
+        fmt = "%Y-%m-%dT%H" if "T" in entry_iso else "%Y-%m-%d"
+        t0 = time.mktime(time.strptime(entry_iso[:13] if "T" in entry_iso else entry_iso[:10], fmt))
+    except Exception:
+        t0 = None
+    held_h = int(max(0, (time.time() - t0) / 3600)) if t0 else None
+    stop = False
+    r = None
+    price = None
+    try:
+        hours = max(48, (held_h or 48) + 2)
+        c = _fetch_binance(sym, min(hours, 1000))
+        closes = [x["c"] for x in c]
+        r = _rsi(closes)
+        price = closes[-1] if closes else None
+        if t0 and entry_price > 0:
+            ref = entry_iso[:13]
+            for x in c:
+                if x["iso"] >= ref and x["l"] is not None and x["l"] <= entry_price * 0.90:
+                    stop = True
+                    break
+    except Exception as e:
+        return {"error": f"{sym}: {str(e)[:120]}"}
+    flip = False
+    try:
+        btc = _fetch_binance("BTC", 220, interval="1d")
+        cb = [x["c"] for x in btc]
+        k = 2 / 201
+        e = cb[0]
+        for cl in cb:
+            e = cl * k + e * (1 - k)
+        flip = cb[-1] < e
+    except Exception:
+        flip = None
+    if rule == "bull":
+        exit_rsi = r is not None and r > 70
+        cap = held_h is not None and held_h >= 240
+    else:
+        exit_rsi = r is not None and r > 65
+        cap = held_h is not None and held_h >= 72
+    return {"symbol": sym, "rule": rule, "price": price, "rsi14": r,
+            "hours_held": held_h, "stop_hit": stop,
+            "exit_rsi_reached": exit_rsi, "time_cap_reached": cap,
+            "regime_flip_btc": flip,
+            "exit_now": bool(stop or exit_rsi or cap or flip)}
+
+
+@mcp.tool()
+def get_hourly_history(symbol: str, hours: int = 3000) -> dict:
+    """Historique horaire Binance avec pagination, jusqu'a 3000 heures (backtests,
+    transposition horaire des regles). Pas de repli CoinGecko."""
+    h = max(2, min(3000, int(hours)))
+    sym = symbol.upper()
+    try:
+        out = []
+        end = None
+        while len(out) < h:
+            url = f"https://api.binance.com/api/v3/klines?symbol={sym}USDT&interval=1h&limit=1000"
+            if end:
+                url += f"&endTime={end}"
+            data = _get(url)
+            if not data:
+                break
+            page = [{"iso": time.strftime("%Y-%m-%dT%H", time.gmtime(c[0] / 1000)),
+                     "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
+                     "c": float(c[4]), "v": round(float(c[7]))} for c in data]
+            out = page + out
+            end = data[0][0] - 3600000
+            if len(data) < 1000:
+                break
+        out = out[-h:]
+        return {"symbol": sym, "hours": len(out), "candles": out}
+    except Exception as e:
+        return {"error": f"{symbol}: {str(e)[:150]}"}
+
+
+@mcp.tool()
+def get_fear_greed_history(days: int = 365) -> dict:
+    """Historique du Fear and Greed index (alternative.me, gratuit, sans cle).
+    Jusqu'a 730 jours. Pour la calibration des regles de contexte macro."""
+    d = max(1, min(730, int(days)))
+    try:
+        data = _get(f"https://api.alternative.me/fng/?limit={d}&format=json")
+        rows = [{"date": time.strftime("%Y-%m-%d", time.gmtime(int(x["timestamp"]))),
+                 "value": int(x["value"]), "label": x["value_classification"]}
+                for x in data["data"]]
+        rows.reverse()
+        return {"days": len(rows), "history": rows}
+    except Exception as e:
+        return {"error": f"FNG indisponible : {str(e)[:150]}"}
+
+
+@mcp.tool()
+def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
+    """get_indicators pour une liste de symboles separes par des virgules, en un seul appel
+    (portefeuille et liste de surveillance). Maximum 20 symboles."""
+    out = {}
+    errs = []
+    for sym in [s.strip().upper() for s in symbols.split(",") if s.strip()][:20]:
+        try:
+            out[sym] = get_indicators(sym, hours)
+        except Exception as e:
+            errs.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.1)
+    return {"indicators": out, "errors": errs}
+
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
+
 
