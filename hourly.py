@@ -17,10 +17,10 @@ def _get(url, timeout=30):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
-def _fetch_binance(symbol, hours):
-    data = _get(f"https://api.binance.com/api/v3/klines?symbol={symbol.upper()}USDT&interval=1h&limit={hours}")
+def _fetch_binance(symbol, hours, interval="1h"):
+    data = _get(f"https://api.binance.com/api/v3/klines?symbol={symbol.upper()}USDT&interval={interval}&limit={hours}")
     return [{
-        "iso": time.strftime("%Y-%m-%dT%H", time.gmtime(c[0] / 1000)),
+        "iso": time.strftime("%Y-%m-%dT%H" if interval == "1h" else "%Y-%m-%d", time.gmtime(c[0] / 1000)),
         "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
         "c": float(c[4]), "v": round(float(c[7]))
     } for c in data]
@@ -118,9 +118,54 @@ def _macd(closes):
         sig.append(s)
     return {"macd": round(lines[-1], 6), "signal": round(sig[-1], 6), "bullish": lines[-1] > sig[-1]}
 
+def _macd_hist(closes):
+    """Histogramme MACD sur les 2 dernieres bougies, pour la regle d'entree (hist en hausse)."""
+    if len(closes) < 36:
+        return None
+    ka, kb = 2 / 13, 2 / 27
+    a = b = closes[0]
+    lines = []
+    for c in closes:
+        a = c * ka + a * (1 - ka)
+        b = c * kb + b * (1 - kb)
+        lines.append(a - b)
+    ks = 2 / 10
+    s = lines[0]
+    hist = []
+    for v in lines:
+        s = v * ks + s * (1 - ks)
+        hist.append(v - s)
+    return {"hist": round(hist[-1], 6), "hist_prev": round(hist[-2], 6),
+            "hist_rising": hist[-1] > hist[-2]}
+
+def _atr_pct(candles, n=14):
+    """ATR n en pourcentage du dernier close. Necessite o/h/l (bougies Binance)."""
+    if len(candles) < n + 1:
+        return None
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
+        if h is None or l is None:
+            return None
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return round((sum(trs[-n:]) / n) / candles[-1]["c"] * 100, 2)
+
+def _stoch_k(candles, n=14):
+    """Stochastique %K n sur bougies horaires. Necessite h/l."""
+    if len(candles) < n:
+        return None
+    win = candles[-n:]
+    if any(c["h"] is None or c["l"] is None for c in win):
+        return None
+    hh = max(c["h"] for c in win)
+    ll = min(c["l"] for c in win)
+    if hh == ll:
+        return 50.0
+    return round(100 * (candles[-1]["c"] - ll) / (hh - ll), 1)
+
 @mcp.tool()
 def get_indicators(symbol: str, hours: int = 720) -> dict:
-    """RSI 14, MACD et volume relatif sur bougies horaires (dernieres valeurs)."""
+    """RSI 14, MACD, volume relatif, ATR 14 et stochastique 14 sur bougies horaires."""
     try:
         c = _fetch(symbol, _clamp(hours))
         closes = [x["c"] for x in c]
@@ -132,7 +177,10 @@ def get_indicators(symbol: str, hours: int = 720) -> dict:
             "rsi14_h": _rsi(closes),
             "rsi14_4h": _rsi(closes[-1::-4][::-1]),
             "macd": _macd(closes),
+            "macd_hist": _macd_hist(closes),
             "vol_vs_avg30": round(vols[-1] / avg30, 2) if avg30 else None,
+            "atr14_pct": _atr_pct(c),
+            "stoch14_k": _stoch_k(c),
             "chg_24h_pct": round((closes[-1] / closes[-25] - 1) * 100, 2) if len(closes) >= 25 else None
         }
     except Exception as e:
@@ -179,6 +227,45 @@ def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYP
         except Exception as e:
             out[s.upper()] = {"ok": False, "error": str(e)[:80]}
     return {"coverage": out}
+
+@mcp.tool()
+def get_market_regime() -> dict:
+    """Regime de marche global base sur BTC : prix vs EMA 200 horaire + pente 24 h.
+    Retourne regime = 'bull' (prix>EMA et pente>0) | 'bear' (prix<EMA et pente<0) | 'range'."""
+    try:
+        c = _fetch_binance("BTC", 300)
+        if len(c) < 250:
+            return {"error": f"donnees BTC insuffisantes ({len(c)} bougies)"}
+        closes = [x["c"] for x in c]
+        k = 2 / 201
+        e = closes[0]
+        emas = [e]
+        for cl in closes[1:]:
+            e = cl * k + e * (1 - k)
+            emas.append(e)
+        price, ema_now, ema_24h = closes[-1], emas[-1], emas[-25]
+        slope = (ema_now - ema_24h) / ema_24h * 100
+        if price > ema_now and slope > 0:
+            regime = "bull"
+        elif price < ema_now and slope < 0:
+            regime = "bear"
+        else:
+            regime = "range"
+        return {"regime": regime, "price": price,
+                "ema200_h": round(ema_now, 2), "slope_24h_pct": round(slope, 3),
+                "at": c[-1]["iso"]}
+    except Exception as e:
+        return {"error": f"BTC: {str(e)[:150]} ; reessayer ou repli web"}
+
+@mcp.tool()
+def get_daily_klines(symbol: str, days: int = 365) -> dict:
+    """Bougies journalieres Binance (paire USDT) pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko."""
+    d = max(30, min(1000, int(days)))
+    try:
+        c = _fetch_binance(symbol, d, interval="1d")
+        return {"symbol": symbol.upper(), "days": len(c), "candles": c}
+    except Exception as e:
+        return {"error": f"{symbol}: {str(e)[:150]} ; paire {symbol.upper()}USDT inexistante sur Binance ou repli non disponible"}
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
