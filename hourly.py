@@ -258,6 +258,51 @@ def get_market_regime() -> dict:
         return {"error": f"BTC: {str(e)[:150]} ; reessayer ou repli web"}
 
 @mcp.tool()
+def get_regime_board() -> dict:
+    """Boitier v2 : etat du regime journalier BTC avec hysteresis 3 clotures, bande range +/-3 %,
+    anciennete du regime et zone grise. base du filtre de commutation du wallet d'essai."""
+    try:
+        c = _fetch_binance("BTC", 310, interval="1d")
+        if len(c) < 210:
+            return {"error": f"donnees BTC insuffisantes ({len(c)})"}
+        closes = [x["c"] for x in c]
+        k = 2 / 201
+        e = closes[0]
+        emas = [e]
+        for cl in closes[1:]:
+            e = cl * k + e * (1 - k)
+            emas.append(e)
+        cons = 0
+        prev = ""
+        confirmed = ""
+        age = -1
+        dev = 0.0
+        grey = True
+        for i in range(200, len(c)):
+            dev = (closes[i] / emas[i] - 1) * 100
+            raw = "range" if abs(dev) < 3 else ("bull" if dev > 0 else "bear")
+            cons = cons + 1 if raw == prev else 1
+            prev = raw
+            if not confirmed:
+                if cons >= 3:
+                    confirmed = raw
+                    age = 3
+            elif raw != confirmed and cons >= 3:
+                confirmed = raw
+                age = 0
+            elif raw == confirmed:
+                age += 1
+            grey = raw != confirmed
+        return {
+            "regime": confirmed, "grey": grey, "dev_pct": round(dev, 2),
+            "age_days": age, "cable_entree_bull_ok": (not grey and confirmed == "bull" and age >= 5),
+            "at": c[-1]["iso"]
+        }
+    except Exception as e:
+        return {"error": f"BTC: {str(e)[:150]} ; reessayer ou repli web"}
+
+
+@mcp.tool()
 def get_daily_klines(symbol: str, days: int = 365) -> dict:
     """Bougies journalieres Binance (paire USDT) pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko."""
     d = max(30, min(1000, int(days)))
@@ -269,3 +314,4 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
+
