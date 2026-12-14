@@ -34,8 +34,14 @@ def _get(url, timeout=30):
             if e.code not in (429, 418):
                 raise
     raise last
-def _fetch_binance(symbol, hours, interval="1h"):
-    data = _get(f"https://api.binance.com/api/v3/klines?symbol={symbol.upper()}USDT&interval={interval}&limit={hours}")
+def _fetch_binance(symbol, hours, interval="1h", quote="USDT"):
+    # Correctif 14/12/2026 soir : cote parametrable (USDT par defaut). Si le symbole
+    # se termine deja par la cote (ex. AKTUSDC avec quote=USDC), la paire est prise
+    # telle quelle : plus de doublement de suffixe.
+    s = symbol.upper()
+    q = quote.upper()
+    pair = s if s.endswith(q) and len(s) > len(q) else s + q
+    data = _get(f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={interval}&limit={hours}")
     return [{
         "iso": time.strftime("%Y-%m-%dT%H" if interval == "1h" else "%Y-%m-%d", time.gmtime(c[0] / 1000)),
         "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
@@ -329,13 +335,22 @@ def get_regime_board() -> dict:
 
 @mcp.tool()
 def get_daily_klines(symbol: str, days: int = 365) -> dict:
-    """Bougies journalieres Binance (paire USDT) pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko."""
+    """Bougies journalieres Binance pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko.
+    Paire USDT par defaut ; un suffixe de cote est accepte : AKTUSDC -> paire AKT/USDC,
+    utile pour les tokens sans paire USDT (ex. AKT, paire USDC uniquement)."""
     d = max(30, min(1000, int(days)))
+    s = symbol.upper()
+    quote = "USDT"
+    for q in ("USDC", "FDUSD", "USDT"):
+        if s.endswith(q) and len(s) > len(q):
+            s = s[:-len(q)]
+            quote = q
+            break
     try:
-        c = _fetch_binance(symbol, d, interval="1d")
+        c = _fetch_binance(s, d, interval="1d", quote=quote)
         return {"symbol": symbol.upper(), "days": len(c), "candles": c}
     except Exception as e:
-        return {"error": f"{symbol}: {str(e)[:150]} ; paire {symbol.upper()}USDT inexistante sur Binance ou repli non disponible"}
+        return {"error": f"{symbol}: {str(e)[:150]} ; paire {s}{quote} inexistante sur Binance ou repli non disponible"}
 
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
 
