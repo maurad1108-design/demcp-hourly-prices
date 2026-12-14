@@ -1,4 +1,4 @@
-import urllib.request, json, time
+import urllib.request, urllib.error, json, time
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("hourly-prices", host="0.0.0.0", port=8080)
@@ -9,14 +9,30 @@ CG_IDS = {
     "INJ": "injective", "AKT": "akash-network", "ATOM": "cosmos", "GRT": "the-graph",
     "ANKR": "ankr", "FET": "artificial-superintelligence-alliance", "JASMY": "jasmycoin",
     "ARB": "arbitrum", "SOL": "solana", "RSR": "reserve-rights-token",
-    "IO": "io-net", "HYPE": "hyperliquid", "BTC": "bitcoin", "ETH": "ethereum"
+    "IO": "io-net", "HYPE": "hyperliquid", "BTC": "bitcoin", "ETH": "ethereum",
+    "MLN": "enzyme", "RIO": "realio-network"
 }
+
+# Symboles dont la paire Binance est a eviter : MLN y est en cours de delisting
+# (annonce Binance de fin 2026, cote ecartee du reste du marche) ; on force CoinGecko.
+FORCE_CG = {"MLN"}
 
 def _get(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "demcp-hourly/0.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
-
+    last = None
+    # Correctif 14/12/2026 : reessai avec pause exponentielle sur les limites de debit
+    # HTTP 429 (et 418 bannissement temporaire Binance), au lieu d'echouer sec.
+    for wait in (0, 2, 6):
+        if wait:
+            time.sleep(wait)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in (429, 418):
+                raise
+    raise last
 def _fetch_binance(symbol, hours, interval="1h"):
     data = _get(f"https://api.binance.com/api/v3/klines?symbol={symbol.upper()}USDT&interval={interval}&limit={hours}")
     return [{
@@ -24,7 +40,6 @@ def _fetch_binance(symbol, hours, interval="1h"):
         "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
         "c": float(c[4]), "v": round(float(c[7]))
     } for c in data]
-
 def _fetch_coingecko(symbol, hours):
     cid = CG_IDS.get(symbol.upper())
     if not cid:
@@ -43,22 +58,21 @@ def _fetch_coingecko(symbol, hours):
     for c in out:
         seen.setdefault(c["iso"], c)
     return list(seen.values())[-hours:]
-
 def _fetch(symbol, hours, quote="USD"):
     key = f"{symbol}-{hours}"
     now = time.time()
     if key in CACHE and now - CACHE[key][0] < CACHE_TTL:
         return CACHE[key][1]
     out = None
-    try:
-        out = _fetch_binance(symbol, hours)
-    except Exception:
-        out = None
+    if symbol.upper() not in FORCE_CG:
+        try:
+            out = _fetch_binance(symbol, hours)
+        except Exception:
+            out = None
     if not out:
         out = _fetch_coingecko(symbol, hours)
     CACHE[key] = (now, out)
     return out
-
 def _clamp(hours):
     return max(24, min(2000, int(hours)))
 
@@ -82,7 +96,6 @@ def get_hourly_batch(symbols: str, hours: int = 720) -> dict:
         except Exception as e:
             out[s.upper()] = {"error": str(e)[:150]}
     return {"hours": _clamp(hours), "batch": out}
-
 def _rsi(closes, n=14):
     if len(closes) < n + 1:
         return None
@@ -99,7 +112,6 @@ def _rsi(closes, n=14):
         ag = (ag * (n - 1) + max(d, 0)) / n
         al = (al * (n - 1) + max(-d, 0)) / n
     return round(100 - 100 / (1 + (100 if al == 0 else ag / al)), 1)
-
 def _macd(closes):
     if len(closes) < 35:
         return None
@@ -117,7 +129,6 @@ def _macd(closes):
         s = v * ks + s * (1 - ks)
         sig.append(s)
     return {"macd": round(lines[-1], 6), "signal": round(sig[-1], 6), "bullish": lines[-1] > sig[-1]}
-
 def _macd_hist(closes):
     """Histogramme MACD sur les 2 dernieres bougies, pour la regle d'entree (hist en hausse)."""
     if len(closes) < 36:
@@ -137,7 +148,6 @@ def _macd_hist(closes):
         hist.append(v - s)
     return {"hist": round(hist[-1], 6), "hist_prev": round(hist[-2], 6),
             "hist_rising": hist[-1] > hist[-2]}
-
 def _atr_pct(candles, n=14):
     """ATR n en pourcentage du dernier close. Necessite o/h/l (bougies Binance)."""
     if len(candles) < n + 1:
@@ -149,7 +159,6 @@ def _atr_pct(candles, n=14):
             return None
         trs.append(max(h - l, abs(h - pc), abs(l - pc)))
     return round((sum(trs[-n:]) / n) / candles[-1]["c"] * 100, 2)
-
 def _stoch_k(candles, n=14):
     """Stochastique %K n sur bougies horaires. Necessite h/l."""
     if len(candles) < n:
@@ -218,11 +227,12 @@ def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYP
         try:
             c = _fetch(s, 48)
             src = "coingecko"
-            try:
-                _fetch_binance(s, 48)
-                src = "binance"
-            except Exception:
-                pass
+            if s.upper() not in FORCE_CG:
+                try:
+                    _fetch_binance(s, 48)
+                    src = "binance"
+                except Exception:
+                    pass
             out[s.upper()] = {"ok": True, "source": src, "last": c[-1]["iso"] if c else None}
         except Exception as e:
             out[s.upper()] = {"ok": False, "error": str(e)[:80]}
@@ -269,7 +279,7 @@ def get_regime_board() -> dict:
         k = 2 / 201
         e = closes[0]
         emas = [e]
-        for cl in closes[1:]:
+        for cl in closes:
             e = cl * k + e * (1 - k)
             emas.append(e)
         cons = 0
@@ -299,7 +309,7 @@ def get_regime_board() -> dict:
             "at": c[-1]["iso"]
         }
     except Exception as e:
-        return {"error": f"BTC: {str(e)[:150]} ; reessayer ou repli web"}
+        return {"error": f"BTC: {str(e)[:150]}"}
 
 
 @mcp.tool()
@@ -313,7 +323,6 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
         return {"error": f"{symbol}: {str(e)[:150]} ; paire {symbol.upper()}USDT inexistante sur Binance ou repli non disponible"}
 
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
-
 
 @mcp.tool()
 def get_signals(timeframe: str = "1h") -> dict:
@@ -352,7 +361,6 @@ def get_signals(timeframe: str = "1h") -> dict:
         time.sleep(0.15)
     return {"timeframe": timeframe, "signals": out, "errors": errors[:8],
             "scanned": len(UNIVERSE)}
-
 
 @mcp.tool()
 def get_position_status(symbol: str, rule: str = "bear", entry_price: float = 0.0, entry_iso: str = "") -> dict:
@@ -410,7 +418,6 @@ def get_position_status(symbol: str, rule: str = "bear", entry_price: float = 0.
             "regime_flip_btc": flip,
             "exit_now": bool(stop or exit_rsi or cap or flip)}
 
-
 @mcp.tool()
 def get_hourly_history(symbol: str, hours: int = 3000) -> dict:
     """Historique horaire Binance avec pagination, jusqu'a 3000 heures (backtests,
@@ -439,7 +446,6 @@ def get_hourly_history(symbol: str, hours: int = 3000) -> dict:
     except Exception as e:
         return {"error": f"{symbol}: {str(e)[:150]}"}
 
-
 @mcp.tool()
 def get_fear_greed_history(days: int = 365) -> dict:
     """Historique du Fear and Greed index (alternative.me, gratuit, sans cle).
@@ -454,7 +460,6 @@ def get_fear_greed_history(days: int = 365) -> dict:
         return {"days": len(rows), "history": rows}
     except Exception as e:
         return {"error": f"FNG indisponible : {str(e)[:150]}"}
-
 
 @mcp.tool()
 def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
@@ -473,5 +478,3 @@ def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
-
-
