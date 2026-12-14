@@ -81,6 +81,33 @@ def _fetch_coinbase_daily(symbol, days):
                     "o": float(c[3]), "h": float(c[2]), "l": float(c[1]),
                     "c": float(c[4]), "v": round(float(c[5]))})
     return out[-days:] if len(out) > days else out
+def _fetch_binance_deep(symbol, days, quote="USDT"):
+    # Extension 15/12/2026 : pagination par endTime vers l'origine de la paire spot,
+    # jusqu'a 4000 bougies journalieres (profondeur d'historique pour get_daily_klines).
+    s = symbol.upper()
+    q = quote.upper()
+    pair = s if s.endswith(q) and len(s) > len(q) else s + q
+    out = []
+    end = None
+    while len(out) < days:
+        url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval=1d&limit=1000"
+        if end:
+            url += f"&endTime={end}"
+        data = _get(url)
+        if not isinstance(data, list) or not data:
+            break
+        page = [{
+            "iso": time.strftime("%Y-%m-%d", time.gmtime(c[0] / 1000)),
+            "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
+            "c": float(c[4]), "v": round(float(c[7]))
+        } for c in data]
+        out = page + out
+        end = data[0][0] - 86400000
+        if len(data) < 1000:
+            break
+        time.sleep(0.3)
+    out = out[-days:] if len(out) > days else out
+    return out
 def _fetch_coingecko(symbol, hours):
     cid = CG_IDS.get(symbol.upper())
     if not cid:
@@ -369,11 +396,11 @@ def get_regime_board() -> dict:
 
 @mcp.tool()
 def get_daily_klines(symbol: str, days: int = 365) -> dict:
-    """Bougies journalieres pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko.
-    Ordre des sources : Binance spot (paire USDT par defaut, suffixe accepte ex. AKTUSDC),
-    puis Binance futures (perp USDT), puis Coinbase (livre -USD adosse USDC).
-    La serie la plus longue gagne ; le champ source donne la provenance."""
-    d = max(30, min(1000, int(days)))
+    """Bougies journalieres pour calibrage long terme. Jusqu'a 4000 jours sur Binance spot
+    (pagination, profondeur jusqu'a l'origine de la paire). Pas de repli CoinGecko.
+    Repli futures Binance puis Coinbase (livre -USD adosse USDC) seulement si la paire
+    spot n'existe pas ; le champ source donne la provenance."""
+    d = max(30, min(4000, int(days)))
     s = symbol.upper()
     quote = "USDT"
     for q in ("USDC", "FDUSD", "USDT"):
@@ -384,22 +411,22 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
     best = None
     src = None
     try:
-        best = _fetch_binance(s, d, interval="1d", quote=quote)
+        best = _fetch_binance_deep(s, d, quote=quote)
         src = "binance_spot"
     except Exception:
         pass
-    if not best or len(best) < d:
+    if not best:
         try:
-            f = _fetch_binance_futures(s, d)
-            if not best or len(f) > len(best):
+            f = _fetch_binance_futures(s, min(d, 1500))
+            if f:
                 best = f
                 src = "binance_futures"
         except Exception:
             pass
-    if not best or len(best) < d:
+    if not best:
         try:
             cb = _fetch_coinbase_daily(s, d)
-            if cb and (not best or len(cb) > len(best)):
+            if cb:
                 best = cb
                 src = "coinbase"
         except Exception:
