@@ -4,6 +4,7 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("hourly-prices", host="0.0.0.0", port=8080)
 CACHE = {}
 CACHE_TTL = 600
+NEGCACHE = {}
 
 CG_IDS = {
     "INJ": "injective", "AKT": "akash-network", "ATOM": "cosmos", "GRT": "the-graph",
@@ -69,8 +70,22 @@ def _fetch(symbol, hours, quote="USD"):
             out = _fetch_binance(symbol, hours)
         except Exception:
             out = None
+    # Correctif 14/12/2026 : cache negatif d'une minute apres un echec (429 CoinGecko
+    # notamment) pour ne pas marteler l'API et aggraver la limite de debit.
+    if key in NEGCACHE and now - NEGCACHE[key] < 60:
+        raise RuntimeError("limite de debit recente, reessayer dans une minute ou repli web")
+    out = None
+    if symbol.upper() not in FORCE_CG:
+        try:
+            out = _fetch_binance(symbol, hours)
+        except Exception:
+            out = None
     if not out:
-        out = _fetch_coingecko(symbol, hours)
+        try:
+            out = _fetch_coingecko(symbol, hours)
+        except Exception as e:
+            NEGCACHE[key] = time.time()
+            raise
     CACHE[key] = (now, out)
     return out
 def _clamp(hours):
