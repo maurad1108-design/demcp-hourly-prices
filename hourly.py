@@ -47,6 +47,40 @@ def _fetch_binance(symbol, hours, interval="1h", quote="USDT"):
         "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
         "c": float(c[4]), "v": round(float(c[7]))
     } for c in data]
+def _fetch_binance_futures(symbol, days, interval="1d"):
+    # Correctif 14/12/2026 soir : repli sur les perp USD-M de Binance (fapi) pour les
+    # tokens sans paire spot (ex. AKT). Meme forme de bougies que _fetch_binance.
+    pair = symbol.upper() + "USDT"
+    data = _get(f"https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval={interval}&limit={min(days, 1500)}")
+    return [
+        {"iso": time.strftime("%Y-%m-%d" if interval == "1d" else "%Y-%m-%dT%H", time.gmtime(c[0] / 1000)),
+         "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
+         "c": float(c[4]), "v": round(float(c[7]))} for c in data]
+def _fetch_coinbase_daily(symbol, days):
+    # Correctif 14/12/2026 soir : repli Coinbase (livre -USD, adosse a l'USDC depuis 2023)
+    # pour les tokens absents de Binance (ex. AKT). Pagination 250 jours par page.
+    product = f"{symbol.upper()}-USD"
+    rows = {}
+    end = int(time.time())
+    for _ in range(8):
+        start = end - 250 * 86400
+        url = f"https://api.exchange.coinbase.com/products/{product}/candles?granularity=86400&start={start}&end={end}"
+        data = _get(url)
+        if not isinstance(data, list) or not data:
+            break
+        for c in data:
+            rows[c[0]] = c
+        if len(data) < 250:
+            break
+        end = min(x[0] for x in data) - 86400
+        time.sleep(0.4)
+    out = []
+    for t in sorted(rows):
+        c = rows[t]
+        out.append({"iso": time.strftime("%Y-%m-%d", time.gmtime(t)),
+                    "o": float(c[3]), "h": float(c[2]), "l": float(c[1]),
+                    "c": float(c[4]), "v": round(float(c[5]))})
+    return out[-days:] if len(out) > days else out
 def _fetch_coingecko(symbol, hours):
     cid = CG_IDS.get(symbol.upper())
     if not cid:
@@ -335,9 +369,10 @@ def get_regime_board() -> dict:
 
 @mcp.tool()
 def get_daily_klines(symbol: str, days: int = 365) -> dict:
-    """Bougies journalieres Binance pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko.
-    Paire USDT par defaut ; un suffixe de cote est accepte : AKTUSDC -> paire AKT/USDC,
-    utile pour les tokens sans paire USDT (ex. AKT, paire USDC uniquement)."""
+    """Bougies journalieres pour calibrage long terme. Max 1000 jours. Pas de repli CoinGecko.
+    Ordre des sources : Binance spot (paire USDT par defaut, suffixe accepte ex. AKTUSDC),
+    puis Binance futures (perp USDT), puis Coinbase (livre -USD adosse USDC).
+    La serie la plus longue gagne ; le champ source donne la provenance."""
     d = max(30, min(1000, int(days)))
     s = symbol.upper()
     quote = "USDT"
@@ -346,11 +381,32 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
             s = s[:-len(q)]
             quote = q
             break
+    best = None
+    src = None
     try:
-        c = _fetch_binance(s, d, interval="1d", quote=quote)
-        return {"symbol": symbol.upper(), "days": len(c), "candles": c}
-    except Exception as e:
-        return {"error": f"{symbol}: {str(e)[:150]} ; paire {s}{quote} inexistante sur Binance ou repli non disponible"}
+        best = _fetch_binance(s, d, interval="1d", quote=quote)
+        src = "binance_spot"
+    except Exception:
+        pass
+    if not best or len(best) < d:
+        try:
+            f = _fetch_binance_futures(s, d)
+            if not best or len(f) > len(best):
+                best = f
+                src = "binance_futures"
+        except Exception:
+            pass
+    if not best or len(best) < d:
+        try:
+            cb = _fetch_coinbase_daily(s, d)
+            if cb and (not best or len(cb) > len(best)):
+                best = cb
+                src = "coinbase"
+        except Exception:
+            pass
+    if not best:
+        return {"error": f"{symbol}: aucune source ; paire {s}{quote} inexistante sur Binance spot, futures et Coinbase"}
+    return {"symbol": symbol.upper(), "source": src, "days": len(best), "candles": best}
 
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
 
