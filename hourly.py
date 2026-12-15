@@ -435,6 +435,18 @@ def get_daily_klines(symbol: str, days: int = 365) -> dict:
         return {"error": f"{symbol}: aucune source ; paire {s}{quote} inexistante sur Binance spot, futures et Coinbase"}
     return {"symbol": symbol.upper(), "source": src, "days": len(best), "candles": best}
 
+
+@mcp.tool()
+def get_daily_klines_csv(symbol: str, days: int = 4000) -> dict:
+    """Bougies journalieres au format CSV compact (date,open,high,low,close,volume).
+    Meme cascade de sources que get_daily_klines ; sortie compacte pour gros volumes."""
+    r = get_daily_klines(symbol, days)
+    if "error" in r:
+        return r
+    lines = [f"{c['iso']},{c['o']},{c['h']},{c['l']},{c['c']},{c['v']}" for c in r["candles"]]
+    return {"symbol": r["symbol"], "source": r["source"], "days": r["days"], "csv": "\n".join(lines)}
+
+
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
 
 @mcp.tool()
