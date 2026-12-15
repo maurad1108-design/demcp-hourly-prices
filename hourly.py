@@ -11,8 +11,23 @@ CG_IDS = {
     "ANKR": "ankr", "FET": "artificial-superintelligence-alliance", "JASMY": "jasmycoin",
     "ARB": "arbitrum", "SOL": "solana", "RSR": "reserve-rights-token",
     "IO": "io-net", "HYPE": "hyperliquid", "BTC": "bitcoin", "ETH": "ethereum",
-    "MLN": "enzyme", "RIO": "realio-network"
+    "MLN": "enzyme", "RIO": "realio-network", "QNT": "quant-network",
+    "SUI": "sui", "SEI": "sei-network", "TIA": "celestia", "ENA": "ethena",
+    "ONDO": "ondo-finance", "JUP": "jupiter", "PYTH": "pyth-network", "XLM": "stellar",
+    "HBAR": "hedera-hashgraph", "LINK": "chainlink", "UNI": "uniswap", "AAVE": "aave",
+    "DOT": "polkadot", "AVAX": "avalanche-2", "NEAR": "near", "OP": "optimism",
+    "BNB": "binancecoin", "XRP": "ripple", "ADA": "cardano", "DOGE": "dogecoin",
+    "LTC": "litecoin", "TRX": "tron", "BCH": "bitcoin-cash", "ETC": "ethereum-classic",
+    "FIL": "filecoin", "RENDER": "render-token", "SYRUP": "maple-finance",
+    "SNX": "synthetix", "SYRUP": "maple-finance",
 }
+
+# Rate limiter global CoinGecko : le plan keyless est limite par IP partagee (~10 calls/min
+# en pratique, 429 au-dela). On espace les appels CoinGecko d'au moins 6 secondes.
+# Correctif 15/12/2026 : evite la "tempete de 429" qui faisait tomber le flux SSE
+# sur Render (offre gratuite, budget temps depasse) lors des scans de 39 tokens.
+_CG_LAST_CALL = [0.0]
+_CG_MIN_INTERVAL = 6.0
 
 # Symboles dont la paire Binance est a eviter : MLN y est en cours de delisting
 # (annonce Binance de fin 2026, cote ecartee du reste du marche) ; on force CoinGecko.
@@ -112,6 +127,11 @@ def _fetch_coingecko(symbol, hours):
     cid = CG_IDS.get(symbol.upper())
     if not cid:
         raise ValueError("id CoinGecko inconnu pour " + symbol)
+    # Rate limiting global : attend si le dernier appel CoinGecko date de moins de 6s
+    elapsed = time.time() - _CG_LAST_CALL[0]
+    if elapsed < _CG_MIN_INTERVAL:
+        time.sleep(_CG_MIN_INTERVAL - elapsed)
+    _CG_LAST_CALL[0] = time.time()
     days = min(90, max(2, hours // 24 + 1))
     d = _get(f"https://api.coingecko.com/api/v3/coins/{cid}/market_chart?vs_currency=usd&days={days}")
     vols = {t: v for t, v in d.get("total_volumes", [])}
@@ -600,13 +620,15 @@ def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
 
 @mcp.tool()
 def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
-                      universe: str = "", hours: int = 48) -> dict:
+                      universe: str = "", hours: int = 48, max_tokens: int = 15) -> dict:
     """Detecte les mouvements haussiers massifs avec explosion de volume sur l'univers.
     Retourne les tokens avec chg_24h >= min_chg_pct ET volume >= min_vol_ratio x moyenne 30j.
-    universe par defaut = UNIVERSE (39 tokens). hours = profondeur d'analyse."""
-    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:40]
+    universe par defaut = UNIVERSE (39 tokens). max_tokens limite le scan (15 par defaut,
+    recommande : portefeuille perso ~13 tokens pour eviter le timeout Render free tier).
+    Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
+    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
     movers = []
-    errors = []
+    skipped = []
     for sym in syms:
         try:
             c = _fetch(sym, max(hours, 200))
@@ -625,21 +647,24 @@ def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
                     "price": closes[-1], "at": c[-1]["iso"]
                 })
         except Exception as e:
-            errors.append(f"{sym}: {str(e)[:60]}")
-        time.sleep(0.1)
+            skipped.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.2)
     movers.sort(key=lambda x: x["chg_24h_pct"], reverse=True)
     return {"movers": movers, "count": len(movers),
             "criteria": {"min_chg_pct": min_chg_pct, "min_vol_ratio": min_vol_ratio},
-            "errors": errors[:8], "scanned": len(syms)}
+            "skipped": skipped[:8], "scanned": len(syms)}
 
 
 @mcp.tool()
-def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int = 48) -> dict:
+def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int = 48,
+                    max_tokens: int = 15) -> dict:
     """Detecte les explosions de volume seules (sans filtre de prix), ex. accumulation avant mouvement.
-    Volume du jour >= min_vol_ratio x moyenne 30 jours precedents."""
-    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:40]
+    Volume du jour >= min_vol_ratio x moyenne 30 jours precedents.
+    max_tokens limite le scan (15 par defaut, recommande portefeuille ~13 tokens).
+    Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
+    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
     spikes = []
-    errors = []
+    skipped = []
     for sym in syms:
         try:
             c = _fetch(sym, max(hours, 200))
@@ -656,12 +681,12 @@ def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int
                     "price": closes[-1], "rsi14_h": _rsi(closes), "at": c[-1]["iso"]
                 })
         except Exception as e:
-            errors.append(f"{sym}: {str(e)[:60]}")
-        time.sleep(0.1)
+            skipped.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.2)
     spikes.sort(key=lambda x: x["vol_ratio"], reverse=True)
     return {"spikes": spikes, "count": len(spikes),
             "criteria": {"min_vol_ratio": min_vol_ratio},
-            "errors": errors[:8], "scanned": len(syms)}
+            "skipped": skipped[:8], "scanned": len(syms)}
 
 
 if __name__ == "__main__":
