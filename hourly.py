@@ -316,7 +316,7 @@ def get_price_now(symbol: str) -> dict:
         return {"error": f"{symbol}: {str(e)[:150]}"}
 
 @mcp.tool()
-def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYPE,SYRUP,MLN,SNX,QNT") -> dict:
+def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYPE,SYRUP,SNX,QNT") -> dict:
     """Couverture d'une liste de symboles et source qui les fournit."""
     out = {}
     for s in [x.strip() for x in check.split(",") if x.strip()][:20]:
