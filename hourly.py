@@ -131,20 +131,14 @@ def _fetch(symbol, hours, quote="USD"):
     now = time.time()
     if key in CACHE and now - CACHE[key][0] < CACHE_TTL:
         return CACHE[key][1]
-    out = None
-    if symbol.upper() not in FORCE_CG:
-        try:
-            out = _fetch_binance(symbol, hours)
-        except Exception:
-            out = None
-    # Correctif 14/12/2026 : cache negatif d'une minute apres un echec (429 CoinGecko
+    # Correctif 15/12/2026 : cache negatif d'une minute apres un echec (429 CoinGecko
     # notamment) pour ne pas marteler l'API et aggraver la limite de debit.
     if key in NEGCACHE and now - NEGCACHE[key] < 60:
         raise RuntimeError("limite de debit recente, reessayer dans une minute ou repli web")
     out = None
     if symbol.upper() not in FORCE_CG:
         try:
-            out = _fetch_binance(symbol, hours)
+            out = _fetch_binance(symbol, hours, quote=quote)
         except Exception:
             out = None
     if not out:
@@ -544,16 +538,19 @@ def get_position_status(symbol: str, rule: str = "bear", entry_price: float = 0.
             "exit_now": bool(stop or exit_rsi or cap or flip)}
 
 @mcp.tool()
-def get_hourly_history(symbol: str, hours: int = 3000) -> dict:
+def get_hourly_history(symbol: str, hours: int = 3000, quote: str = "USDT") -> dict:
     """Historique horaire Binance avec pagination, jusqu'a 3000 heures (backtests,
-    transposition horaire des regles). Pas de repli CoinGecko."""
+    transposition horaire des regles). Pas de repli CoinGecko.
+    quote = devise de cotation (USDT par defaut, USDC possible)."""
     h = max(2, min(3000, int(hours)))
     sym = symbol.upper()
+    q = quote.upper()
+    pair = sym if sym.endswith(q) and len(sym) > len(q) else sym + q
     try:
         out = []
         end = None
         while len(out) < h:
-            url = f"https://api.binance.com/api/v3/klines?symbol={sym}USDT&interval=1h&limit=1000"
+            url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval=1h&limit=1000"
             if end:
                 url += f"&endTime={end}"
             data = _get(url)
@@ -567,7 +564,7 @@ def get_hourly_history(symbol: str, hours: int = 3000) -> dict:
             if len(data) < 1000:
                 break
         out = out[-h:]
-        return {"symbol": sym, "hours": len(out), "candles": out}
+        return {"symbol": sym, "quote": q, "hours": len(out), "candles": out}
     except Exception as e:
         return {"error": f"{symbol}: {str(e)[:150]}"}
 
@@ -599,6 +596,72 @@ def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
             errs.append(f"{sym}: {str(e)[:60]}")
         time.sleep(0.1)
     return {"indicators": out, "errors": errs}
+
+
+@mcp.tool()
+def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
+                      universe: str = "", hours: int = 48) -> dict:
+    """Detecte les mouvements haussiers massifs avec explosion de volume sur l'univers.
+    Retourne les tokens avec chg_24h >= min_chg_pct ET volume >= min_vol_ratio x moyenne 30j.
+    universe par defaut = UNIVERSE (39 tokens). hours = profondeur d'analyse."""
+    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:40]
+    movers = []
+    errors = []
+    for sym in syms:
+        try:
+            c = _fetch(sym, max(hours, 200))
+            closes = [x["c"] for x in c]
+            vols = [x["v"] for x in c]
+            if len(closes) < 26 or len(vols) < 50:
+                continue
+            chg = round((closes[-1] / closes[-25] - 1) * 100, 2)
+            avg_vol = sum(vols[-50:-20]) / 30 if len(vols) >= 50 else None
+            vol_ratio = round(vols[-1] / avg_vol, 2) if avg_vol else None
+            rsi = _rsi(closes)
+            if chg >= min_chg_pct and vol_ratio and vol_ratio >= min_vol_ratio:
+                movers.append({
+                    "symbol": sym, "chg_24h_pct": chg,
+                    "vol_ratio": vol_ratio, "rsi14_h": rsi,
+                    "price": closes[-1], "at": c[-1]["iso"]
+                })
+        except Exception as e:
+            errors.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.1)
+    movers.sort(key=lambda x: x["chg_24h_pct"], reverse=True)
+    return {"movers": movers, "count": len(movers),
+            "criteria": {"min_chg_pct": min_chg_pct, "min_vol_ratio": min_vol_ratio},
+            "errors": errors[:8], "scanned": len(syms)}
+
+
+@mcp.tool()
+def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int = 48) -> dict:
+    """Detecte les explosions de volume seules (sans filtre de prix), ex. accumulation avant mouvement.
+    Volume du jour >= min_vol_ratio x moyenne 30 jours precedents."""
+    syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:40]
+    spikes = []
+    errors = []
+    for sym in syms:
+        try:
+            c = _fetch(sym, max(hours, 200))
+            vols = [x["v"] for x in c]
+            closes = [x["c"] for x in c]
+            if len(vols) < 50:
+                continue
+            avg_vol = sum(vols[-50:-20]) / 30
+            vol_ratio = round(vols[-1] / avg_vol, 2) if avg_vol else None
+            chg = round((closes[-1] / closes[-25] - 1) * 100, 2) if len(closes) >= 25 else None
+            if vol_ratio and vol_ratio >= min_vol_ratio:
+                spikes.append({
+                    "symbol": sym, "vol_ratio": vol_ratio, "chg_24h_pct": chg,
+                    "price": closes[-1], "rsi14_h": _rsi(closes), "at": c[-1]["iso"]
+                })
+        except Exception as e:
+            errors.append(f"{sym}: {str(e)[:60]}")
+        time.sleep(0.1)
+    spikes.sort(key=lambda x: x["vol_ratio"], reverse=True)
+    return {"spikes": spikes, "count": len(spikes),
+            "criteria": {"min_vol_ratio": min_vol_ratio},
+            "errors": errors[:8], "scanned": len(syms)}
 
 
 if __name__ == "__main__":
