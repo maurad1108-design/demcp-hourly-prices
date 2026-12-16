@@ -866,15 +866,20 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
         to_block = min(block + 9900, end_block)
         for topic in SWAP_TOPICS:
             for pool in pools:
+                # POST form-data (plus fiable que GET pour les topics en V2)
                 import urllib.parse as _up
-                qs = _up.urlencode({
+                body = _up.urlencode({
                     "chainid": 1, "module": "logs", "action": "getLogs",
                     "fromBlock": block, "toBlock": to_block, "address": pool,
                     "topic0": topic, "apikey": ETHERSCAN_API_KEY,
-                })
-                url = f"https://api.etherscan.io/v2/api?{qs}"
+                }).encode()
+                req = urllib.request.Request(
+                    "https://api.etherscan.io/v2/api", data=body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded",
+                             "User-Agent": "demcp-hourly/0.1"})
                 try:
-                    d = _get(url)
+                    with urllib.request.urlopen(req, timeout=30) as _r:
+                        d = json.loads(_r.read().decode())
                 except Exception as e:
                     return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
                 if not isinstance(d, dict):
