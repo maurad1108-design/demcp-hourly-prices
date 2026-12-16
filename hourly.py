@@ -858,11 +858,18 @@ def _etherscan_api(params: dict) -> dict:
         return json.loads(_r.read().decode())
 
 
+def _int_field(v) -> int:
+    """Champ numerique Etherscan : la V1 renvoie du decimal en string, la V2 peut renvoyer
+    de l'hexadecimal ('0x...'). Gere les deux, plus les entiers natifs."""
+    s = str(v)
+    return int(s, 16) if s.lower().startswith("0x") else int(s)
+
+
 def _block_by_ts(ts: int, closest: str = "before") -> int:
     d = _etherscan_api({"chainid": 1, "module": "block", "action": "getblocknobytime",
                         "timestamp": ts, "closest": closest, "apikey": ETHERSCAN_API_KEY})
     if isinstance(d, dict) and d.get("status") == "1":
-        return int(d["result"])
+        return _int_field(d["result"])
     raise RuntimeError(str(d.get("result", d.get("message", "erreur inconnue")))[:120])
 
 
@@ -900,6 +907,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     # Correctif 16/12/2026 : l'ancien calcul 12 s/bloc depuis le genesis placait la fenetre
     # AU-DELA du sommet reel de la chaine (fenetre dans le futur -> 0 swap systematique).
     # Blocs exacts via getblocknobytime + topic0 Swap + pagination page/offset + pacing 5 req/s.
+    # Correctif 16/12/2026 (2) : l'API V2 renvoie les timeStamp en hexadecimal -> _int_field.
     try:
         start_block = _block_by_ts(start_ts, "before")
         end_block = _block_by_ts(end_ts, "before")
@@ -948,7 +956,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
                         topics = log.get("topics") or []
                         if not topic0 and (not topics or topics[0] not in SWAP_TOPICS):
                             continue
-                        ts = int(log.get("timeStamp", 0))
+                        ts = _int_field(log.get("timeStamp", 0))
                         day = time.strftime("%Y-%m-%d", time.gmtime(ts))
                         daily.setdefault(day, {"tx": 0})
                         daily[day]["tx"] += 1
