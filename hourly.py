@@ -866,9 +866,13 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
         to_block = min(block + 9900, end_block)
         for topic in SWAP_TOPICS:
             for pool in pools:
-                url = (f"https://api.etherscan.io/v2/api?chainid=1&module=logs&action=getLogs"
-                       f"&fromBlock={block}&toBlock={to_block}&address={pool}"
-                       f"&topic0={topic}&apikey={ETHERSCAN_API_KEY}")
+                import urllib.parse as _up
+                qs = _up.urlencode({
+                    "chainid": 1, "module": "logs", "action": "getLogs",
+                    "fromBlock": block, "toBlock": to_block, "address": pool,
+                    "topic0": topic, "apikey": ETHERSCAN_API_KEY,
+                })
+                url = f"https://api.etherscan.io/v2/api?{qs}"
                 try:
                     d = _get(url)
                 except Exception as e:
