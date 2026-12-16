@@ -4,6 +4,10 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("hourly-prices", host="0.0.0.0", port=8080)
 CACHE = {}
 CACHE_TTL = 600
+# Cache long (6 h) pour les gros fetches (movers/spikes avec hours>=100) : evite de
+# saturer CoinGecko en re-telechargeant les memes historiques a chaque scan.
+# Correctif 16/12/2026 : les lots de 5 tokens passaient 4/5 en skipped (429).
+CACHE_TTL_LONG = 6 * 3600
 NEGCACHE = {}
 
 CG_IDS = {
@@ -27,7 +31,7 @@ CG_IDS = {
 # Correctif 15/12/2026 : evite la "tempete de 429" qui faisait tomber le flux SSE
 # sur Render (offre gratuite, budget temps depasse) lors des scans de 39 tokens.
 _CG_LAST_CALL = [0.0]
-_CG_MIN_INTERVAL = 6.0
+_CG_MIN_INTERVAL = 10.0
 
 # Symboles dont la paire Binance est a eviter : MLN y est en cours de delisting
 # (annonce Binance de fin 2026, cote ecartee du reste du marche) ; on force CoinGecko.
@@ -149,7 +153,8 @@ def _fetch_coingecko(symbol, hours):
 def _fetch(symbol, hours, quote="USD"):
     key = f"{symbol}-{hours}"
     now = time.time()
-    if key in CACHE and now - CACHE[key][0] < CACHE_TTL:
+    ttl = CACHE_TTL_LONG if hours >= 100 else CACHE_TTL
+    if key in CACHE and now - CACHE[key][0] < ttl:
         return CACHE[key][1]
     # Correctif 15/12/2026 : cache negatif d'une minute apres un echec (429 CoinGecko
     # notamment) pour ne pas marteler l'API et aggraver la limite de debit.
