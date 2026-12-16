@@ -884,12 +884,17 @@ POOL_SWAP_TOPIC = {
 }
 
 
-def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0) -> dict:
-    """Swaps du pool entre blocs b et tb : dict {date: nb}. Paginé (1000/page), scindé
-    en deux moitiés au plafond Etherscan 'PageNo x Offset <= 10000' (fenêtres chargées) :
-    les logs déjà comptés sont jetés puis chaque moitié rescannée (pas de double comptage)."""
+def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0, fails: list = None) -> dict:
+    """Swaps du pool entre blocs b et tb : dict {date: nb}. Paginé (1000/page).
+    Toute fenêtre incomplète est SCINDÉE en deux moitiés rescannées (jamais de perte
+    silencieuse) : plafond 'PageNo x Offset <= 10000', timeouts Etherscan sur les pages
+    hautes des gros volumes, erreurs persistantes. Les ranges sous la granularité minimale
+    sont listés dans fails et signalés dans la réponse."""
+    if fails is None:
+        fails = []
     local: dict = {}
-    if tb - b < 1500 or depth > 8:
+    if tb - b < 1500 or depth > 10:
+        fails.append(f"b{b}-b{tb}")
         return local
     page = 1
     retries = 0
@@ -903,34 +908,26 @@ def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0) -> dict:
         try:
             d = _etherscan_api(params)
         except Exception:
-            retries += 1
-            if retries > 2:
+            d = None
+        if isinstance(d, dict) and d.get("status") == "1":
+            logs = d.get("result") or []
+        else:
+            raw = (str(d.get("result") or "") + " " + str(d.get("message", ""))) if isinstance(d, dict) else "erreur reseau"
+            mlow = raw.lower()
+            if "no records found" in mlow:
                 return local
-            time.sleep(2.0)
-            continue
-        if not isinstance(d, dict):
-            return local
-        msg = str(d.get("message", ""))
-        res = d.get("result")
-        mlow = ((str(res) if res is not None else "") + " " + msg).lower()
-        if d.get("status") == "1":
-            logs = res or []
-        elif "no records found" in mlow:
-            return local
-        elif "too large" in mlow or "pageno" in mlow:
+            if not ("too large" in mlow or "pageno" in mlow or "timeout" in mlow):
+                retries += 1
+                if retries <= 2:
+                    time.sleep(5.0 if "rate limit" in mlow else 2.0)
+                    continue
             mid = (b + tb) // 2
             local = {}
-            for part in (_dex_scan(pool, topic0, b, mid, depth + 1),
-                         _dex_scan(pool, topic0, mid + 1, tb, depth + 1)):
+            for part in (_dex_scan(pool, topic0, b, mid, depth + 1, fails),
+                         _dex_scan(pool, topic0, mid + 1, tb, depth + 1, fails)):
                 for k, v in part.items():
                     local[k] = local.get(k, 0) + v
             return local
-        else:
-            retries += 1
-            if retries > 3:
-                return local
-            time.sleep(2.0)
-            continue
         for log in logs:
             topics = log.get("topics") or []
             if not topic0 and (not topics or topics[0] not in SWAP_TOPICS):
@@ -943,8 +940,8 @@ def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0) -> dict:
         if page >= 10:
             mid = (b + tb) // 2
             local = {}
-            for part in (_dex_scan(pool, topic0, b, mid, depth + 1),
-                         _dex_scan(pool, topic0, mid + 1, tb, depth + 1)):
+            for part in (_dex_scan(pool, topic0, b, mid, depth + 1, fails),
+                         _dex_scan(pool, topic0, mid + 1, tb, depth + 1, fails)):
                 for k, v in part.items():
                     local[k] = local.get(k, 0) + v
             return local
@@ -962,7 +959,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     if not token_address.lower().startswith("0x") or len(token_address) != 42:
         return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
     days = max(1, min(365, int(days)))
-    ckey = f"dexvolv2:{token_address.lower()}:{days}"
+    ckey = f"dexvolv3:{token_address.lower()}:{days}"
     now = time.time()
     if ckey in CACHE and now - CACHE[ckey][0] < CACHE_TTL_LONG:
         return CACHE[ckey][1]
@@ -974,20 +971,22 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     # Correctifs 16/12/2026 : (1) blocs exacts via getblocknobytime (l'ancienne estimation
     # 12 s/bloc plaçait la fenêtre au-delà du sommet de chaîne -> 0 swap), (2) timeStamp
     # V2 en hexadécimal -> _int_field, (3) topic Swap V3 exact, (4) pagination : arrêt sur
-    # page vide uniquement, (5) plafond PageNo x Offset <= 10000 -> scission de fenêtre.
+    # page vide uniquement, (5) plafond PageNo x Offset <= 10000 -> scission de fenêtre,
+    # (6) timeout Etherscan sur les pages hautes -> scission aussi, ranges perdus signalés.
     try:
         start_block = _block_by_ts(start_ts, "before")
         end_block = _block_by_ts(end_ts, "before")
     except Exception as e:
         return {"error": f"Etherscan getblocknobytime: {str(e)[:150]}"}
     daily = {}
+    fails: list = []
     WINDOW = 60000
     block = start_block
     while block <= end_block:
         to_block = min(block + WINDOW, end_block)
         for pool in pools:
             topic0 = POOL_SWAP_TOPIC.get(pool.lower())
-            part = _dex_scan(pool, topic0, block, to_block)
+            part = _dex_scan(pool, topic0, block, to_block, 0, fails)
             for k, v in part.items():
                 daily[k] = daily.get(k, 0) + v
         block = to_block + 1
@@ -1001,6 +1000,8 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
         "daily": rows,
         "note": "tx_count = nombre de swaps par jour (proxy d'activite DEX) ; volume_usd non calcule"
     }
+    if fails:
+        result["incomplete_ranges"] = fails[:20]
     CACHE[ckey] = (now, result)
     return result
 
