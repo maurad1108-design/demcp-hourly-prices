@@ -320,6 +320,44 @@ def get_price_now(symbol: str) -> dict:
     except Exception as e:
         return {"error": f"{symbol}: {str(e)[:150]}"}
 
+
+_EURUSD_CACHE = [0.0, 0.0]  # [taux, timestamp]
+
+def _eurusd_rate() -> float:
+    """Taux EUR/USD via Frankfurter (API gratuite, pas de cle). Cache 1 h."""
+    now = time.time()
+    if _EURUSD_CACHE[0] and now - _EURUSD_CACHE[1] < 3600:
+        return _EURUSD_CACHE[0]
+    try:
+        d = _get("https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR")
+        rate = float(d["rates"]["EUR"])
+        _EURUSD_CACHE[0] = rate
+        _EURUSD_CACHE[1] = now
+        return rate
+    except Exception:
+        # Fallback : taux fixe raisonnable si Frankfurter est down
+        return _EURUSD_CACHE[0] or 0.92
+
+
+@mcp.tool()
+def get_price_now_eur(symbol: str) -> dict:
+    """Dernier prix en EUR et variations 1 h / 24 h d'un symbole.
+    Conversion USD->EUR via Frankfurter (cache 1 h)."""
+    r = get_price_now(symbol)
+    if "error" in r:
+        return r
+    eur_usd = _eurusd_rate()
+    price_eur = round(r["price"] * eur_usd, 6)
+    return {
+        "symbol": r["symbol"],
+        "price_usd": r["price"],
+        "price_eur": price_eur,
+        "eurusd_rate": round(eur_usd, 5),
+        "at": r["at"],
+        "chg_1h_pct": r["chg_1h_pct"],
+        "chg_24h_pct": r["chg_24h_pct"]
+    }
+
 @mcp.tool()
 def get_symbols(check: str = "INJ,AKT,ATOM,GRT,ANKR,FET,JASMY,ARB,SOL,RSR,IO,HYPE,SYRUP,SNX,QNT") -> dict:
     """Couverture d'une liste de symboles et source qui les fournit."""
@@ -625,10 +663,10 @@ def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
 
 @mcp.tool()
 def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
-                      universe: str = "", hours: int = 48, max_tokens: int = 15) -> dict:
+                      universe: str = "", hours: int = 48, max_tokens: int = 6) -> dict:
     """Detecte les mouvements haussiers massifs avec explosion de volume sur l'univers.
     Retourne les tokens avec chg_24h >= min_chg_pct ET volume >= min_vol_ratio x moyenne 30j.
-    universe par defaut = UNIVERSE (39 tokens). max_tokens limite le scan (15 par defaut,
+    universe par defaut = UNIVERSE (39 tokens). max_tokens limite le scan (6 par defaut, plafond validé 5-6 tokens par appel pour tenir dans le budget Render free tier),
     recommande : portefeuille perso ~13 tokens pour eviter le timeout Render free tier).
     Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
@@ -662,10 +700,10 @@ def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
 
 @mcp.tool()
 def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int = 48,
-                    max_tokens: int = 15) -> dict:
+                    max_tokens: int = 6) -> dict:
     """Detecte les explosions de volume seules (sans filtre de prix), ex. accumulation avant mouvement.
     Volume du jour >= min_vol_ratio x moyenne 30 jours precedents.
-    max_tokens limite le scan (15 par defaut, recommande portefeuille ~13 tokens).
+    max_tokens limite le scan (6 par defaut, plafond validé 5-6 tokens par appel pour tenir dans le budget Render free tier), recommande portefeuille ~13 tokens).
     Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
     spikes = []
