@@ -864,36 +864,39 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     total_tx = 0
     while block <= end_block:
         to_block = min(block + 9900, end_block)
-        for topic in SWAP_TOPICS:
-            for pool in pools:
-                # POST form-data (plus fiable que GET pour les topics en V2)
-                import urllib.parse as _up
-                body = _up.urlencode({
-                    "chainid": 1, "module": "logs", "action": "getLogs",
-                    "fromBlock": block, "toBlock": to_block, "address": pool,
-                    "topic0": topic, "apikey": ETHERSCAN_API_KEY,
-                }).encode()
-                req = urllib.request.Request(
-                    "https://api.etherscan.io/v2/api", data=body,
-                    headers={"Content-Type": "application/x-www-form-urlencoded",
-                             "User-Agent": "demcp-hourly/0.1"})
-                try:
-                    with urllib.request.urlopen(req, timeout=30) as _r:
-                        d = json.loads(_r.read().decode())
-                except Exception as e:
-                    return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
-                if not isinstance(d, dict):
-                    continue
-                if d.get("status") == "0" and d.get("message") == "No records found":
-                    continue
-                if d.get("status") != "1":
-                    return {"error": f"Etherscan: {d.get('result', d.get('message', '?'))[:150]}"}
-                for log in d.get("result", []):
-                    ts = int(log.get("timeStamp", 0))
-                    day = time.strftime("%Y-%m-%d", time.gmtime(ts))
-                    daily.setdefault(day, {"tx": 0})
-                    daily[day]["tx"] += 1
-                    total_tx += 1
+        for pool in pools:
+            # PAS de topic0 dans la requête (Etherscan V2 rejette "Invalid topic0 length" en GET/POST param) :
+            # on filtre les topics côté serveur après récupération des logs du pool.
+            import urllib.parse as _up
+            body = _up.urlencode({
+                "chainid": 1, "module": "logs", "action": "getLogs",
+                "fromBlock": block, "toBlock": to_block, "address": pool,
+                "apikey": ETHERSCAN_API_KEY,
+            }).encode()
+            req = urllib.request.Request(
+                "https://api.etherscan.io/v2/api", data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded",
+                         "User-Agent": "demcp-hourly/0.1"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as _r:
+                    d = json.loads(_r.read().decode())
+            except Exception as e:
+                return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
+            if not isinstance(d, dict):
+                continue
+            if d.get("status") == "0" and d.get("message") == "No records found":
+                continue
+            if d.get("status") != "1":
+                return {"error": f"Etherscan: {d.get('result', d.get('message', '?'))[:150]}"}
+            for log in d.get("result", []):
+                topics = log.get("topics") or []
+                if not topics or topics[0] not in SWAP_TOPICS:
+                    continue  # filtre Swap côté serveur
+                ts = int(log.get("timeStamp", 0))
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                daily.setdefault(day, {"tx": 0})
+                daily[day]["tx"] += 1
+                total_tx += 1
         block = to_block + 1
     rows = [{"date": d, "tx_count": v["tx"]} for d, v in sorted(daily.items())]
     return {
