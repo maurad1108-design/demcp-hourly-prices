@@ -850,77 +850,127 @@ except Exception:
 DEX_POOLS = DEFAULT_DEX_POOLS
 
 
+def _etherscan_api(params: dict) -> dict:
+    import urllib.parse as _up
+    url = "https://api.etherscan.io/v2/api?" + _up.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "demcp-hourly/0.1"})
+    with urllib.request.urlopen(req, timeout=30) as _r:
+        return json.loads(_r.read().decode())
+
+
+def _block_by_ts(ts: int, closest: str = "before") -> int:
+    d = _etherscan_api({"chainid": 1, "module": "block", "action": "getblocknobytime",
+                        "timestamp": ts, "closest": closest, "apikey": ETHERSCAN_API_KEY})
+    if isinstance(d, dict) and d.get("status") == "1":
+        return int(d["result"])
+    raise RuntimeError(str(d.get("result", d.get("message", "erreur inconnue")))[:120])
+
+
+# Topic Swap exact par pool connu (V2 a gauche, V3 a droite) ; les pools ajoutes via
+# DEX_POOLS_JSON et absents de cette table sont interroges sans topic0 (filtre serveur).
+POOL_SWAP_TOPIC = {
+    "0xd3d2e2692501a5c9ca623199d38826e513033a17": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
+    "0x1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801": "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",
+    "0xa2107fa5b38d9bbd2c461d6edf11b11a50f6b974": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
+    "0xa6cc3c2531fdaa6ae1a3ca84c2855806728693e8": "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",
+    "0xa43fe16908251ee70ef74718545e4fe6c5ccec9f": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
+}
+
+
 @mcp.tool()
 def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
-    """Volume de swaps quotidien d'un token ERC-20 sur Ethereum mainnet (Uniswap V2/V3, SushiSwap).
-    token_address = adresse du contrat ERC-20. days <= 365.
-    Réponse compacte: une ligne par jour (date, volume_usd estimé, nb tx).
-    Token non-EVM ou clé manquante: erreur explicite."""
+    """Nombre de swaps quotidien d'un token ERC-20 sur Ethereum mainnet (pools Uniswap V2/V3,
+    SushiSwap). token_address = adresse du contrat ERC-20. days <= 365.
+    Reponse compacte: une ligne par jour (date, nb de swaps). Resultat en cache 6 h.
+    Token inconnu ou cle manquante: erreur explicite."""
     if not ETHERSCAN_API_KEY:
         return {"error": "ETHERSCAN_API_KEY non configurée côté serveur"}
     if not token_address.lower().startswith("0x") or len(token_address) != 42:
         return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
     days = max(1, min(365, int(days)))
+    ckey = f"dexvol:{token_address.lower()}:{days}"
+    now = time.time()
+    if ckey in CACHE and now - CACHE[ckey][0] < CACHE_TTL_LONG:
+        return CACHE[ckey][1]
     pools = DEX_POOLS.get(token_address.lower(), [])
     if not pools:
         return {"error": f"aucun pool DEX connu pour {token_address} — définir DEX_POOLS_JSON côté serveur"}
-    end_ts = int(time.time())
+    end_ts = int(now)
     start_ts = end_ts - days * 86400
-    # Etherscan getLogs: max 1000 résultats par requête, on pagine par blocs de ~10k blocs
-    daily: dict[str, dict] = {}
-    cursor_block = start_ts and None
-    # Bloc Etherscan ~ 10 000 blocs (~19h), on avance par blocs de 9900
-    # Calcul du bloc de départ approximatif (15s/bloc depuis genesis)
-    GENESIS_TS = 1438269973
-    SEC_PER_BLOCK = 12
-    start_block = max(0, int((start_ts - GENESIS_TS) / SEC_PER_BLOCK))
-    end_block = int((end_ts - GENESIS_TS) / SEC_PER_BLOCK)
-    block = start_block
+    # Correctif 16/12/2026 : l'ancien calcul 12 s/bloc depuis le genesis placait la fenetre
+    # AU-DELA du sommet reel de la chaine (fenetre dans le futur -> 0 swap systematique).
+    # Blocs exacts via getblocknobytime + topic0 Swap + pagination page/offset + pacing 5 req/s.
+    try:
+        start_block = _block_by_ts(start_ts, "before")
+        end_block = _block_by_ts(end_ts, "before")
+    except Exception as e:
+        return {"error": f"Etherscan getblocknobytime: {str(e)[:150]}"}
+    daily = {}
     total_tx = 0
+    WINDOW = 60000
+    block = start_block
     while block <= end_block:
-        to_block = min(block + 9900, end_block)
+        to_block = min(block + WINDOW, end_block)
         for pool in pools:
-            # PAS de topic0 dans la requête (Etherscan V2 rejette "Invalid topic0 length" en GET/POST param) :
-            # on filtre les topics côté serveur après récupération des logs du pool.
-            import urllib.parse as _up
-            body = _up.urlencode({
-                "chainid": 1, "module": "logs", "action": "getLogs",
-                "fromBlock": block, "toBlock": to_block, "address": pool,
-                "apikey": ETHERSCAN_API_KEY,
-            }).encode()
-            req = urllib.request.Request(
-                "https://api.etherscan.io/v2/api", data=body,
-                headers={"Content-Type": "application/x-www-form-urlencoded",
-                         "User-Agent": "demcp-hourly/0.1"})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as _r:
-                    d = json.loads(_r.read().decode())
-            except Exception as e:
-                return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
-            if not isinstance(d, dict):
-                continue
-            if d.get("status") == "0" and d.get("message") == "No records found":
-                continue
-            if d.get("status") != "1":
-                return {"error": f"Etherscan: {d.get('result', d.get('message', '?'))[:150]}"}
-            for log in d.get("result", []):
-                topics = log.get("topics") or []
-                if not topics or topics[0] not in SWAP_TOPICS:
-                    continue  # filtre Swap côté serveur
-                ts = int(log.get("timeStamp", 0))
-                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
-                daily.setdefault(day, {"tx": 0})
-                daily[day]["tx"] += 1
-                total_tx += 1
+            topic0 = POOL_SWAP_TOPIC.get(pool.lower())
+            win = WINDOW if topic0 else 9900
+            b = block
+            while b <= to_block:
+                tb = min(b + win, to_block)
+                page = 1
+                rate_retries = 0
+                while True:
+                    time.sleep(0.22)
+                    params = {"chainid": 1, "module": "logs", "action": "getLogs",
+                              "fromBlock": b, "toBlock": tb, "address": pool,
+                              "page": page, "offset": 1000, "apikey": ETHERSCAN_API_KEY}
+                    if topic0:
+                        params["topic0"] = topic0
+                    try:
+                        d = _etherscan_api(params)
+                    except Exception as e:
+                        return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
+                    if not isinstance(d, dict):
+                        break
+                    msg = str(d.get("message", ""))
+                    if d.get("status") == "0" and "No records found" in msg:
+                        logs = []
+                    elif d.get("status") != "1":
+                        mlow = (str(d.get("result", "")) + " " + msg).lower()
+                        if "rate limit" in mlow and rate_retries < 3:
+                            rate_retries += 1
+                            time.sleep(1.0)
+                            continue
+                        return {"error": f"Etherscan: {(str(d.get('result', msg)) or '?')[:150]}"}
+                    else:
+                        logs = d.get("result", []) or []
+                    for log in logs:
+                        topics = log.get("topics") or []
+                        if not topic0 and (not topics or topics[0] not in SWAP_TOPICS):
+                            continue
+                        ts = int(log.get("timeStamp", 0))
+                        day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                        daily.setdefault(day, {"tx": 0})
+                        daily[day]["tx"] += 1
+                        total_tx += 1
+                    if not logs or len(logs) < 1000:
+                        break
+                    page += 1
+                    if page > 6:
+                        break
+                b = tb + 1
         block = to_block + 1
     rows = [{"date": d, "tx_count": v["tx"]} for d, v in sorted(daily.items())]
-    return {
+    result = {
         "token": token_address, "chain": "ethereum",
         "pools": pools, "days": days,
+        "start_block": start_block, "end_block": end_block,
         "total_tx": total_tx,
         "daily": rows,
-        "note": "volume_usd non calculé (nécessite prix token + décimales) — tx_count par jour fourni"
+        "note": "tx_count = nombre de swaps par jour (proxy d'activite DEX) ; volume_usd non calcule"
     }
+    CACHE[ckey] = (now, result)
+    return result
 
 
 # ------------------------------------------------------------------
