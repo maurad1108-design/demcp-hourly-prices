@@ -827,12 +827,27 @@ SWAP_TOPICS = {
     "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",  # Swap V3
 }
 
-# Pools majeurs à surveiller par token — surchargé via env DEX_POOLS_JSON
-# Format: {"0xTOKEN...": ["0xPOOL1...", "0xPOOL2..."]}
+# Pools majeurs par token — surchargé/étendu via env DEX_POOLS_JSON si besoin.
+# Pools vérifiés actifs 16/12/2026 (UNI V2+V3 0.3%, LINK V2+V3 0.3%, PEPE V2).
+DEFAULT_DEX_POOLS = {
+    "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984": [  # UNI
+        "0xd3d2e2692501a5c9ca623199d38826e513033a17",  # UNI V2
+        "0x1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801",  # UNI V3 0.3%
+    ],
+    "0x514910771af9ca656af878294719427e254c4394": [  # LINK
+        "0xa2107fa5b38d9bbd2c461d6edf11b11a50f6b974",  # LINK V2
+        "0xa6cc3c2531fdaa6ae1a3ca84c2855806728693e8",  # LINK V3 0.3%
+    ],
+    "0x6982508145454ce325ddbe47a25d4ec3d2311933": [  # PEPE
+        "0xa43fe16908251ee70ef74718545e4fe6c5ccec9f",  # PEPE V2
+    ],
+}
 try:
-    DEX_POOLS = json.loads(os.environ.get("DEX_POOLS_JSON", "{}"))
+    extra = json.loads(os.environ.get("DEX_POOLS_JSON", "{}"))
+    DEFAULT_DEX_POOLS.update({k.lower(): v for k, v in extra.items()})
 except Exception:
-    DEX_POOLS = {}
+    pass
+DEX_POOLS = DEFAULT_DEX_POOLS
 
 
 @mcp.tool()
