@@ -959,25 +959,37 @@ def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0, fails: list = 
 
 
 @mcp.tool()
-def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
+def get_dex_daily_volume(token_address: str, days: int = 30,
+                          start_date: str = "", end_date: str = "") -> dict:
     """Nombre de swaps quotidien d'un token ERC-20 sur Ethereum mainnet (pools Uniswap V2/V3,
-    SushiSwap). token_address = adresse du contrat ERC-20. days <= 365.
-    Reponse compacte: une ligne par jour (date, nb de swaps). Resultat en cache 6 h.
-    Token inconnu ou cle manquante: erreur explicite."""
+    SushiSwap). token_address = adresse du contrat ERC-20.
+    Fenêtre: start_date/end_date en ISO (YYYY-MM-DD) prioritaires sur days (days <= 365,
+    ignoré si start_date est fournie). Reponse compacte: une ligne par jour (date, nb de swaps).
+    Resultat en cache 6 h. Token inconnu ou cle manquante: erreur explicite."""
     if not ETHERSCAN_API_KEY:
         return {"error": "ETHERSCAN_API_KEY non configurée côté serveur"}
     if not token_address.lower().startswith("0x") or len(token_address) != 42:
         return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
-    days = max(1, min(365, int(days)))
-    ckey = f"dexvolv4:{token_address.lower()}:{days}"
     now = time.time()
+    if start_date:
+        try:
+            start_ts = _parse_iso(start_date) // 1000
+        except ValueError as e:
+            return {"error": str(e)}
+        end_ts = _parse_iso(end_date) // 1000 if end_date else int(now)
+        if end_ts <= start_ts:
+            return {"error": "end_date doit être postérieur à start_date"}
+        days = max(1, min(365, (end_ts - start_ts) // 86400 + 1))
+    else:
+        days = max(1, min(365, int(days)))
+        end_ts = int(now)
+        start_ts = end_ts - days * 86400
+    ckey = f"dexvolv4:{token_address.lower()}:{start_ts}:{end_ts}"
     if ckey in CACHE and now - CACHE[ckey][0] < CACHE_TTL_LONG:
         return CACHE[ckey][1]
     pools = DEX_POOLS.get(token_address.lower(), [])
     if not pools:
         return {"error": f"aucun pool DEX connu pour {token_address} — définir DEX_POOLS_JSON côté serveur"}
-    end_ts = int(now)
-    start_ts = end_ts - days * 86400
     # Correctifs 16/12/2026 : (1) blocs exacts via getblocknobytime (l'ancienne estimation
     # 12 s/bloc plaçait la fenêtre au-delà du sommet de chaîne -> 0 swap), (2) timeStamp
     # V2 en hexadécimal -> _int_field, (3) topic Swap V3 exact, (4) pagination : arrêt sur
@@ -1005,6 +1017,8 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     result = {
         "token": token_address, "chain": "ethereum",
         "pools": pools, "days": days,
+        "start_date": time.strftime("%Y-%m-%d", time.gmtime(start_ts)),
+        "end_date": time.strftime("%Y-%m-%d", time.gmtime(end_ts)),
         "start_block": start_block, "end_block": end_block,
         "total_tx": total_tx,
         "daily": rows,
