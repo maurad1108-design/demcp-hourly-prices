@@ -1,5 +1,6 @@
 import urllib.request, urllib.error, json, time, os
 from mcp.server.fastmcp import FastMCP
+from typing import Any
 
 mcp = FastMCP("hourly-prices", host="0.0.0.0", port=8080)
 CACHE = {}
