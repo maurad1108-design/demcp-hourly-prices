@@ -1,4 +1,4 @@
-import urllib.request, urllib.error, json, time
+import urllib.request, urllib.error, json, time, os
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("hourly-prices", host="0.0.0.0", port=8080)
@@ -828,9 +828,8 @@ SWAP_TOPICS = {
 
 # Pools majeurs à surveiller par token — surchargé via env DEX_POOLS_JSON
 # Format: {"0xTOKEN...": ["0xPOOL1...", "0xPOOL2..."]}
-import os as _os
 try:
-    DEX_POOLS = json.loads(_os.environ.get("DEX_POOLS_JSON", "{}"))
+    DEX_POOLS = json.loads(os.environ.get("DEX_POOLS_JSON", "{}"))
 except Exception:
     DEX_POOLS = {}
 
