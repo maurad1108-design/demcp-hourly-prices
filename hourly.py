@@ -824,7 +824,7 @@ ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "")
 # Thèmes de swap des principaux DEX (Uniswap V2/V3, SushiSwap)
 SWAP_TOPICS = {
     "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",  # Swap V2
-    "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",  # Swap V3
+    "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67",  # Swap V3
 }
 
 # Pools majeurs par token — surchargé/étendu via env DEX_POOLS_JSON si besoin.
@@ -877,9 +877,9 @@ def _block_by_ts(ts: int, closest: str = "before") -> int:
 # DEX_POOLS_JSON et absents de cette table sont interroges sans topic0 (filtre serveur).
 POOL_SWAP_TOPIC = {
     "0xd3d2e2692501a5c9ca623199d38826e513033a17": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
-    "0x1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801": "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",
+    "0x1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801": "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67",
     "0xa2107fa5b38d9bbd2c461d6edf11b11a50f6b974": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
-    "0xa6cc3c2531fdaa6ae1a3ca84c2855806728693e8": "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",
+    "0xa6cc3c2531fdaa6ae1a3ca84c2855806728693e8": "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67",
     "0xa43fe16908251ee70ef74718545e4fe6c5ccec9f": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",
 }
 
