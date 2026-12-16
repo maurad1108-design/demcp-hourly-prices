@@ -895,7 +895,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     if not token_address.lower().startswith("0x") or len(token_address) != 42:
         return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
     days = max(1, min(365, int(days)))
-    ckey = f"dexvol:{token_address.lower()}:{days}"
+    ckey = f"dexvolv2:{token_address.lower()}:{days}"
     now = time.time()
     if ckey in CACHE and now - CACHE[ckey][0] < CACHE_TTL_LONG:
         return CACHE[ckey][1]
@@ -961,10 +961,10 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
                         daily.setdefault(day, {"tx": 0})
                         daily[day]["tx"] += 1
                         total_tx += 1
-                    if not logs or len(logs) < 1000:
+                    if not logs:
                         break
                     page += 1
-                    if page > 6:
+                    if page > 30:
                         break
                 b = tb + 1
         block = to_block + 1
