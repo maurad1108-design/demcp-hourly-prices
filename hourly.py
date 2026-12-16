@@ -834,7 +834,7 @@ DEFAULT_DEX_POOLS = {
         "0xd3d2e2692501a5c9ca623199d38826e513033a17",  # UNI V2
         "0x1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801",  # UNI V3 0.3%
     ],
-    "0x514910771af9ca656af878294719427e254c4394": [  # LINK
+    "0x514910771af9ca656af840dff83e8264ecf986ca": [  # LINK
         "0xa2107fa5b38d9bbd2c461d6edf11b11a50f6b974",  # LINK V2
         "0xa6cc3c2531fdaa6ae1a3ca84c2855806728693e8",  # LINK V3 0.3%
     ],
