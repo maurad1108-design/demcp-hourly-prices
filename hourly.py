@@ -732,5 +732,250 @@ def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int
             "skipped": skipped[:8], "scanned": len(syms)}
 
 
+# =====================================================================
+# BRIQUES AJOUTÉES 16/12/2026 — ajout pur, aucune fonction existante modifiée
+# =====================================================================
+
+# ------------------------------------------------------------------
+# BRIQUE 1 : HISTORIQUE HORAIRE/JOURNALIER PAR PLAGE (Binance REST)
+# ------------------------------------------------------------------
+
+KLINES_MAX_PER_RESP = 1500  # plafond de bougies par réponse (limite mémoire client)
+
+def _parse_iso(ts: str) -> int:
+    """Parse une date ISO (YYYY-MM-DD ou YYYY-MM-DDTHH:MM) en timestamp ms."""
+    from datetime import datetime, timezone
+    ts = ts.strip()
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(ts, fmt).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except ValueError:
+            continue
+    raise ValueError(f"date ISO invalide: {ts!r} (attendu: YYYY-MM-DD ou YYYY-MM-DDTHH:MM)")
+
+
+def _klines_to_compact(data: list, interval: str) -> list[dict]:
+    fmt = "%Y-%m-%dT%H" if interval == "1h" else "%Y-%m-%d"
+    return [{
+        "iso": time.strftime(fmt, time.gmtime(c[0] / 1000)),
+        "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
+        "c": float(c[4]), "v": round(float(c[7]))
+    } for c in data]
+
+
+@mcp.tool()
+def get_klines_range(symbol: str, start: str, end: str = "", interval: str = "1h") -> dict:
+    """Bougies Binance sur une plage de dates. symbol ex. BTC (paire {symbol}USDT).
+    start/end en ISO (YYYY-MM-DD ou YYYY-MM-DDTHH:MM). interval: '1h' ou '1d'.
+    Paginé côté serveur: max ~1500 bougies par réponse, champ next_start pour chaîner.
+    Erreurs explicites, pas de repli sur une autre source."""
+    if interval not in ("1h", "1d"):
+        return {"error": f"interval invalide: {interval!r} (attendu: '1h' ou '1d')"}
+    try:
+        start_ms = _parse_iso(start)
+        end_ms = _parse_iso(end) if end else int(time.time() * 1000)
+    except ValueError as e:
+        return {"error": str(e)}
+    if end_ms <= start_ms:
+        return {"error": "end doit être postérieur à start"}
+    pair = symbol.upper() + "USDT"
+    limit = 1000  # max Binance par requête
+    out: list = []
+    cursor = start_ms
+    while cursor < end_ms and len(out) < KLINES_MAX_PER_RESP + limit:
+        url = (f"https://api.binance.com/api/v3/klines?symbol={pair}"
+               f"&interval={interval}&limit={limit}&startTime={cursor}&endTime={end_ms}")
+        try:
+            data = _get(url)
+        except Exception as e:
+            return {"error": f"Binance {pair} {interval}: {str(e)[:150]}"}
+        if not isinstance(data, list) or not data:
+            break
+        out.extend(data)
+        if len(data) < limit:
+            break
+        cursor = data[-1][0] + (3600000 if interval == "1h" else 86400000)
+    out = out[:KLINES_MAX_PER_RESP + 1]  # +1 pour détecter s'il reste des données
+    has_more = len(out) > KLINES_MAX_PER_RESP
+    candles = _klines_to_compact(out[:KLINES_MAX_PER_RESP], interval)
+    result = {
+        "symbol": symbol.upper(), "pair": pair, "interval": interval,
+        "count": len(candles), "candles": candles,
+        "start": start, "end": end or "now",
+    }
+    if has_more and candles:
+        # next_start = timestamp de la bougie suivante (dernier close + 1 interval)
+        last_ts = out[KLINES_MAX_PER_RESP - 1][0]
+        step = 3600000 if interval == "1h" else 86400000
+        result["next_start"] = time.strftime(
+            "%Y-%m-%dT%H:%M" if interval == "1h" else "%Y-%m-%d",
+            time.gmtime((last_ts + step) / 1000))
+    else:
+        result["next_start"] = None
+    return result
+
+
+# ------------------------------------------------------------------
+# BRIQUE 2 : VOLUME DEX QUOTIDIEN (Etherscan getLogs, agrégé serveur)
+# ------------------------------------------------------------------
+
+ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "")
+# Thèmes de swap des principaux DEX (Uniswap V2/V3, SushiSwap)
+SWAP_TOPICS = {
+    "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822",  # Swap V2
+    "0xc42079f94a6350d7e6235f29d566f17eaf43e2e3c0aa2ac9147ce2d13d13b35",  # Swap V3
+}
+
+# Pools majeurs à surveiller par token — surchargé via env DEX_POOLS_JSON
+# Format: {"0xTOKEN...": ["0xPOOL1...", "0xPOOL2..."]}
+import os as _os
+try:
+    DEX_POOLS = json.loads(_os.environ.get("DEX_POOLS_JSON", "{}"))
+except Exception:
+    DEX_POOLS = {}
+
+
+@mcp.tool()
+def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
+    """Volume de swaps quotidien d'un token ERC-20 sur Ethereum mainnet (Uniswap V2/V3, SushiSwap).
+    token_address = adresse du contrat ERC-20. days <= 365.
+    Réponse compacte: une ligne par jour (date, volume_usd estimé, nb tx).
+    Token non-EVM ou clé manquante: erreur explicite."""
+    if not ETHERSCAN_API_KEY:
+        return {"error": "ETHERSCAN_API_KEY non configurée côté serveur"}
+    if not token_address.lower().startswith("0x") or len(token_address) != 42:
+        return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
+    days = max(1, min(365, int(days)))
+    pools = DEX_POOLS.get(token_address.lower(), [])
+    if not pools:
+        return {"error": f"aucun pool DEX connu pour {token_address} — définir DEX_POOLS_JSON côté serveur"}
+    end_ts = int(time.time())
+    start_ts = end_ts - days * 86400
+    # Etherscan getLogs: max 1000 résultats par requête, on pagine par blocs de ~10k blocs
+    daily: dict[str, dict] = {}
+    cursor_block = start_ts and None
+    # Bloc Etherscan ~ 10 000 blocs (~19h), on avance par blocs de 9900
+    # Calcul du bloc de départ approximatif (15s/bloc depuis genesis)
+    GENESIS_TS = 1438269973
+    SEC_PER_BLOCK = 12
+    start_block = max(0, int((start_ts - GENESIS_TS) / SEC_PER_BLOCK))
+    end_block = int((end_ts - GENESIS_TS) / SEC_PER_BLOCK)
+    block = start_block
+    total_tx = 0
+    while block <= end_block:
+        to_block = min(block + 9900, end_block)
+        for topic in SWAP_TOPICS:
+            for pool in pools:
+                url = (f"https://api.etherscan.io/api?module=logs&action=getLogs"
+                       f"&fromBlock={block}&toBlock={to_block}&address={pool}"
+                       f"&topic0={topic}&apikey={ETHERSCAN_API_KEY}")
+                try:
+                    d = _get(url)
+                except Exception as e:
+                    return {"error": f"Etherscan getLogs: {str(e)[:150]}"}
+                if not isinstance(d, dict):
+                    continue
+                if d.get("status") == "0" and d.get("message") == "No records found":
+                    continue
+                if d.get("status") != "1":
+                    return {"error": f"Etherscan: {d.get('result', d.get('message', '?'))[:150]}"}
+                for log in d.get("result", []):
+                    ts = int(log.get("timeStamp", 0))
+                    day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                    daily.setdefault(day, {"tx": 0})
+                    daily[day]["tx"] += 1
+                    total_tx += 1
+        block = to_block + 1
+    rows = [{"date": d, "tx_count": v["tx"]} for d, v in sorted(daily.items())]
+    return {
+        "token": token_address, "chain": "ethereum",
+        "pools": pools, "days": days,
+        "total_tx": total_tx,
+        "daily": rows,
+        "note": "volume_usd non calculé (nécessite prix token + décimales) — tx_count par jour fourni"
+    }
+
+
+# ------------------------------------------------------------------
+# BRIQUE 3 : HYPERLIQUID (API publique, aucune clé requise)
+# ------------------------------------------------------------------
+
+HL_API = "https://api.hyperliquid.xyz/info"
+
+def _hl_post(payload: dict) -> Any:
+    import urllib.request as _ur
+    req = _ur.Request(HL_API, data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json", "User-Agent": "demcp-hourly/0.1"})
+    with _ur.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+@mcp.tool()
+def get_hl_funding(coin: str) -> dict:
+    """Taux de funding actuel du perp Hyperliquid pour coin (ex. BTC, ETH, HYPE)."""
+    try:
+        meta = _hl_post({"type": "metaAndAssetCtxs"})
+        universe = meta[0].get("universe", [])
+        ctxs = meta[1] if len(meta) > 1 else []
+        idx = next((i for i, a in enumerate(universe) if a.get("name", "").upper() == coin.upper()), None)
+        if idx is None:
+            return {"error": f"coin {coin} introuvable sur Hyperliquid"}
+        ctx = ctxs[idx] if idx < len(ctxs) else {}
+        return {"coin": coin.upper(), "funding_rate": ctx.get("funding"),
+                "mark_price": ctx.get("markPx"), "oracle_price": ctx.get("oraclePx"),
+                "open_interest": ctx.get("openInterest"), "prev_day_price": ctx.get("prevDayPx")}
+    except Exception as e:
+        return {"error": f"Hyperliquid funding {coin}: {str(e)[:150]}"}
+
+
+@mcp.tool()
+def get_hl_open_interest(coin: str) -> dict:
+    """Open interest du perp Hyperliquid pour coin (ex. BTC, ETH, HYPE)."""
+    r = get_hl_funding(coin)
+    if "error" in r:
+        return r
+    return {"coin": r["coin"], "open_interest": r.get("open_interest"),
+            "mark_price": r.get("mark_price")}
+
+
+@mcp.tool()
+def get_hl_liquidations(coin: str = "", hours: int = 24) -> dict:
+    """Liquidations récentes sur Hyperliquid. hours <= 72. coin vide = toutes les liquidations récentes."""
+    h = max(1, min(72, int(hours)))
+    try:
+        since = int(time.time() * 1000) - h * 3600000
+        data = _hl_post({"type": "liquidations", "since": since})
+        rows = []
+        for liq in (data or []):
+            if coin and liq.get("coin", "").upper() != coin.upper():
+                continue
+            rows.append({"coin": liq.get("coin"), "side": liq.get("side"),
+                         "size": liq.get("sz"), "price": liq.get("px"),
+                         "time": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(liq.get("time", 0) / 1000))})
+        return {"hours": h, "coin": coin or "all", "count": len(rows), "liquidations": rows[:100]}
+    except Exception as e:
+        return {"error": f"Hyperliquid liquidations: {str(e)[:150]}"}
+
+
+@mcp.tool()
+def get_hl_user_fills(address: str, limit: int = 50) -> dict:
+    """Fills (exécutions) récents d'une adresse sur Hyperliquid (audit wallet).
+    address = 0x... limit <= 200."""
+    if not address.lower().startswith("0x") or len(address) != 42:
+        return {"error": "address invalide (0x... 42 caractères)"}
+    n = max(1, min(200, int(limit)))
+    try:
+        data = _hl_post({"type": "userFills", "user": address})
+        fills = (data or [])[:n]
+        rows = [{
+            "coin": f.get("coin"), "side": f.get("side"), "size": f.get("sz"),
+            "price": f.get("px"), "time": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(f.get("time", 0) / 1000)),
+            "fee": f.get("fee"), "tid": f.get("tid"),
+        } for f in fills]
+        return {"address": address, "count": len(rows), "fills": rows}
+    except Exception as e:
+        return {"error": f"Hyperliquid userFills {address[:10]}...: {str(e)[:150]}"}
+
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
