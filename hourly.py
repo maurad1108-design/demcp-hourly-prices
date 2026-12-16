@@ -939,20 +939,24 @@ def get_hl_open_interest(coin: str) -> dict:
 
 
 @mcp.tool()
-def get_hl_liquidations(coin: str = "", hours: int = 24) -> dict:
-    """Liquidations récentes sur Hyperliquid. hours <= 72. coin vide = toutes les liquidations récentes."""
+def get_hl_liquidations(user: str = "", hours: int = 24) -> dict:
+    """Liquidations Hyperliquid. user = adresse 0x pour ses liquidations (type userLiquidations, startTime en ms).
+    Sans user: renvoie une erreur explicite (pas d'endpoint global public).
+    hours <= 72."""
     h = max(1, min(72, int(hours)))
+    if not user:
+        return {"error": "paramètre 'user' (adresse 0x) requis — l'API Hyperliquid n'expose pas de liquidations globales publiques. Pour un coin: utiliser get_hl_funding / get_hl_open_interest."}
+    if not user.lower().startswith("0x") or len(user) != 42:
+        return {"error": "user invalide (0x... 42 caractères)"}
     try:
-        since = int(time.time() * 1000) - h * 3600000
-        data = _hl_post({"type": "liquidations", "since": since})
+        start_ms = int(time.time() * 1000) - h * 3600000
+        data = _hl_post({"type": "userLiquidations", "user": user, "startTime": start_ms})
         rows = []
         for liq in (data or []):
-            if coin and liq.get("coin", "").upper() != coin.upper():
-                continue
             rows.append({"coin": liq.get("coin"), "side": liq.get("side"),
                          "size": liq.get("sz"), "price": liq.get("px"),
                          "time": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(liq.get("time", 0) / 1000))})
-        return {"hours": h, "coin": coin or "all", "count": len(rows), "liquidations": rows[:100]}
+        return {"user": user, "hours": h, "count": len(rows), "liquidations": rows[:100]}
     except Exception as e:
         return {"error": f"Hyperliquid liquidations: {str(e)[:150]}"}
 
