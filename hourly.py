@@ -898,6 +898,7 @@ def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0, fails: list = 
         return local
     page = 1
     retries = 0
+    confirmed = False
     while True:
         time.sleep(0.22)
         params = {"chainid": 1, "module": "logs", "action": "getLogs",
@@ -936,7 +937,16 @@ def _dex_scan(pool: str, topic0, b: int, tb: int, depth: int = 0, fails: list = 
             day = time.strftime("%Y-%m-%d", time.gmtime(ts))
             local[day] = local.get(day, 0) + 1
         if len(logs) < 1000:
-            return local
+            if page == 1:
+                return local
+            # quirk Etherscan : une page peut renvoyer 999 logs avec des pages restantes ;
+            # page partielle -> une sonde de confirmation avant de terminer.
+            if confirmed:
+                return local
+            confirmed = True
+            page += 1
+            continue
+        confirmed = False
         if page >= 10:
             mid = (b + tb) // 2
             local = {}
@@ -959,7 +969,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
     if not token_address.lower().startswith("0x") or len(token_address) != 42:
         return {"error": "token_address invalide (contrat ERC-20 attendu, 0x...)"}
     days = max(1, min(365, int(days)))
-    ckey = f"dexvolv3:{token_address.lower()}:{days}"
+    ckey = f"dexvolv4:{token_address.lower()}:{days}"
     now = time.time()
     if ckey in CACHE and now - CACHE[ckey][0] < CACHE_TTL_LONG:
         return CACHE[ckey][1]
@@ -980,7 +990,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
         return {"error": f"Etherscan getblocknobytime: {str(e)[:150]}"}
     daily = {}
     fails: list = []
-    WINDOW = 60000
+    WINDOW = 7200  # ~1 jour de blocs : requêtes légères, pagination rare
     block = start_block
     while block <= end_block:
         to_block = min(block + WINDOW, end_block)
