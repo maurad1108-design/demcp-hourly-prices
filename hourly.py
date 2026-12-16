@@ -927,6 +927,7 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
                 tb = min(b + win, to_block)
                 page = 1
                 rate_retries = 0
+                query_retries = 0
                 while True:
                     time.sleep(0.22)
                     params = {"chainid": 1, "module": "logs", "action": "getLogs",
@@ -949,7 +950,13 @@ def get_dex_daily_volume(token_address: str, days: int = 30) -> dict:
                             rate_retries += 1
                             time.sleep(1.0)
                             continue
-                        return {"error": f"Etherscan: {(str(d.get('result', msg)) or '?')[:150]}"}
+                        # Etherscan renvoie parfois des erreurs transitoires (Query Timeout,
+                        # result null) sur les grosses fenetres : 2 reessais avant d'echouer.
+                        if query_retries < 2:
+                            query_retries += 1
+                            time.sleep(2.0)
+                            continue
+                        return {"error": f"Etherscan: {(str(d.get('result')) or msg or '?')[:150]}"}
                     else:
                         logs = d.get("result", []) or []
                     for log in logs:
