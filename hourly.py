@@ -105,6 +105,36 @@ def _fetch_coinbase_daily(symbol, days):
                     "o": float(c[3]), "h": float(c[2]), "l": float(c[1]),
                     "c": float(c[4]), "v": round(float(c[5]))})
     return out[-days:] if len(out) > days else out
+def _fetch_coinbase_hourly(symbol, hours, quote="USDT"):
+    """Repli Coinbase en bougies horaires (granularity=3600, max 300/appel, pagination).
+    Convention cote: USDT/USD/FDUSD -> product SYM-USD (livre adosse USDC), USDC -> SYM-USDC.
+    Un seul essai, timeout strict via _get (10 s), aucun reessai."""
+    s = symbol.upper()
+    q = quote.upper()
+    product = f"{s}-{'USDC' if q == 'USDC' else 'USD'}"
+    end = int(time.time())
+    rows = {}
+    pages = (hours + 299) // 300
+    for i in range(pages):
+        e = end - i * 300 * 3600
+        st = e - 300 * 3600
+        url = (f"https://api.exchange.coinbase.com/products/{product}/candles"
+               f"?granularity=3600&start={st}&end={e}")
+        data = _get(url)
+        if not isinstance(data, list) or not data:
+            break
+        for c in data:
+            rows[c[0]] = c
+        if len(data) < 300:
+            break
+        time.sleep(0.3)
+    out = []
+    for t in sorted(rows):
+        c = rows[t]
+        out.append({"iso": time.strftime("%Y-%m-%dT%H", time.gmtime(t)),
+                    "o": float(c[3]), "h": float(c[2]), "l": float(c[1]),
+                    "c": float(c[4]), "v": round(float(c[5]))})
+    return out[-hours:] if len(out) > hours else out
 def _fetch_binance_deep(symbol, days, quote="USDT"):
     # Extension 15/12/2026 : pagination par endTime vers l'origine de la paire spot,
     # jusqu'a 4000 bougies journalieres (profondeur d'historique pour get_daily_klines).
@@ -155,30 +185,46 @@ def _fetch_coingecko(symbol, hours):
     for c in out:
         seen.setdefault(c["iso"], c)
     return list(seen.values())[-hours:]
-def _fetch(symbol, hours, quote="USD"):
-    key = f"{symbol}-{hours}"
+def _fetch_src(symbol, hours, quote="USDT"):
+    """Cascade inter-source des flux horaires (mission 17/12) :
+    binance_spot -> coinbase -> coingecko. Un seul essai par source, timeout strict
+    (via _get), aucun reessai exponentiel. Le resultat du repli entre dans le cache
+    par (symbole, hours, quote). Renvoie (candles, source)."""
+    key = f"{symbol}-{hours}-{quote.upper()}"
     now = time.time()
     ttl = CACHE_TTL_LONG if hours >= 100 else CACHE_TTL
     if key in CACHE and now - CACHE[key][0] < ttl:
         return CACHE[key][1]
-    # Correctif 15/12/2026 : cache negatif d'une minute apres un echec (429 CoinGecko
-    # notamment) pour ne pas marteler l'API et aggraver la limite de debit.
     if key in NEGCACHE and now - NEGCACHE[key] < 60:
         raise RuntimeError("limite de debit recente, reessayer dans une minute ou repli web")
     out = None
+    src = None
     if symbol.upper() not in FORCE_CG:
         try:
             out = _fetch_binance(symbol, hours, quote=quote)
+            src = "binance_spot"
+        except Exception:
+            out = None
+    if not out:
+        try:
+            out = _fetch_coinbase_hourly(symbol, hours, quote)
+            src = "coinbase"
         except Exception:
             out = None
     if not out:
         try:
             out = _fetch_coingecko(symbol, hours)
-        except Exception as e:
+            src = "coingecko"
+        except Exception:
             NEGCACHE[key] = time.time()
             raise
-    CACHE[key] = (now, out)
-    return out
+    CACHE[key] = (now, (out, src))
+    return out, src
+
+def _fetch(symbol, hours, quote="USDT"):
+    """Compat : ne renvoie que les bougies (les outils existants itèrent dessus)."""
+    candles, _src = _fetch_src(symbol, hours, quote=quote)
+    return candles
 def _clamp(hours):
     return max(24, min(2000, int(hours)))
 
@@ -290,12 +336,13 @@ def _stoch_k(candles, n=14):
 def get_indicators(symbol: str, hours: int = 720) -> dict:
     """RSI 14, MACD, volume relatif, ATR 14 et stochastique 14 sur bougies horaires."""
     try:
-        c = _fetch(symbol, _clamp(hours))
+        c, src = _fetch_src(symbol, _clamp(hours))
         closes = [x["c"] for x in c]
         vols = [x["v"] for x in c]
         avg30 = sum(vols[-50:-20]) / 30 if len(vols) >= 50 else None
         return {
             "symbol": symbol.upper(),
+            "source": src,
             "last_close": closes[-1],
             "rsi14_h": _rsi(closes),
             "rsi14_4h": _rsi(closes[-1::-4][::-1]),
@@ -323,10 +370,10 @@ def check_signal(symbol: str, rsi_buy: float = 30.0) -> dict:
 def get_price_now(symbol: str) -> dict:
     """Dernier prix horaire et variations 1 h / 24 h d'un symbole."""
     try:
-        c = _fetch(symbol, 48)  # cache 10 min (CACHE_TTL) : prix frais sans 429
+        c, src = _fetch_src(symbol, 48)  # cache 10 min (CACHE_TTL) : prix frais sans 429
         closes = [x["c"] for x in c]
         return {
-            "symbol": symbol.upper(), "price": closes[-1], "at": c[-1]["iso"],
+            "symbol": symbol.upper(), "source": src, "price": closes[-1], "at": c[-1]["iso"],
             "chg_1h_pct": round((closes[-1] / closes[-2] - 1) * 100, 2),
             "chg_24h_pct": round((closes[-1] / closes[-25] - 1) * 100, 2)
         }
