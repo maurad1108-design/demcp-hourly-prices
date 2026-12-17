@@ -11,6 +11,19 @@ CACHE_TTL = 600
 CACHE_TTL_LONG = 6 * 3600
 NEGCACHE = {}
 
+# Deadline par appel (cahier des charges 16/12 soir) : tout appel en gros lot a un
+# budget de temps; quand il est epuise, la boucle renvoie les resultats partiels
+# avec incomplete=true au lieu de pendre jusqu'au timeout Render.
+_CALL_DEADLINE = [0.0]
+
+def _start_deadline(seconds: float) -> None:
+    _CALL_DEADLINE[0] = time.time() + max(1.0, float(seconds))
+
+def _deadline_left() -> float:
+    if not _CALL_DEADLINE[0]:
+        return 1e9
+    return _CALL_DEADLINE[0] - time.time()
+
 CG_IDS = {
     "INJ": "injective", "AKT": "akash-network", "ATOM": "cosmos", "GRT": "the-graph",
     "ANKR": "ankr", "FET": "artificial-superintelligence-alliance", "JASMY": "jasmycoin",
@@ -38,22 +51,13 @@ _CG_MIN_INTERVAL = 10.0
 # (annonce Binance de fin 2026, cote ecartee du reste du marche) ; on force CoinGecko.
 FORCE_CG = {"MLN"}
 
-def _get(url, timeout=30):
+def _get(url, timeout=10):
+    """GET JSON avec timeout strict (10 s) et ECHEC RAPIDE sur 429/418.
+    Correctif 16/12 soir (cahier des charges) : plus d'echelle de reessais qui etire
+    les gros lots ; le NEGCACHE cote _fetch protege deja contre le martelage."""
     req = urllib.request.Request(url, headers={"User-Agent": "demcp-hourly/0.1"})
-    last = None
-    # Correctif 14/12/2026 : reessai avec pause exponentielle sur les limites de debit
-    # HTTP 429 (et 418 bannissement temporaire Binance), au lieu d'echouer sec.
-    for wait in (0, 2, 6):
-        if wait:
-            time.sleep(wait)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            last = e
-            if e.code not in (429, 418):
-                raise
-    raise last
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
 def _fetch_binance(symbol, hours, interval="1h", quote="USDT"):
     # Correctif 14/12/2026 soir : cote parametrable (USDT par defaut). Si le symbole
     # se termine deja par la cote (ex. AKTUSDC avec quote=USDC), la paire est prise
@@ -188,16 +192,24 @@ def get_hourly_prices(symbol: str, hours: int = 720) -> dict:
         return {"error": f"{symbol}: {str(e)[:150]} ; reessayer ou repli web"}
 
 @mcp.tool()
-def get_hourly_batch(symbols: str, hours: int = 720) -> dict:
+def get_hourly_batch(symbols: str, hours: int = 720, deadline_s: float = 45) -> dict:
     """Plusieurs symboles en un appel, separes par virgule ex. 'INJ,AKT,FET'."""
     out = {}
-    for s in [x.strip() for x in symbols.split(",") if x.strip()][:12]:
+    _start_deadline(deadline_s)
+    incomplete = False
+    syms = [x.strip() for x in symbols.split(",") if x.strip()][:12]
+    scanned = 0
+    for s in syms:
+        if _deadline_left() <= 0:
+            incomplete = True
+            break
+        scanned += 1
         try:
             c = _fetch(s, _clamp(hours))
             out[s.upper()] = {"count": len(c), "candles": c}
         except Exception as e:
             out[s.upper()] = {"error": str(e)[:150]}
-    return {"hours": _clamp(hours), "batch": out}
+    return {"hours": _clamp(hours), "batch": out, "scanned": scanned, "incomplete": incomplete}
 def _rsi(closes, n=14):
     if len(closes) < n + 1:
         return None
@@ -311,7 +323,7 @@ def check_signal(symbol: str, rsi_buy: float = 30.0) -> dict:
 def get_price_now(symbol: str) -> dict:
     """Dernier prix horaire et variations 1 h / 24 h d'un symbole."""
     try:
-        c = _fetch(symbol, 200)
+        c = _fetch(symbol, 48)  # cache 10 min (CACHE_TTL) : prix frais sans 429
         closes = [x["c"] for x in c]
         return {
             "symbol": symbol.upper(), "price": closes[-1], "at": c[-1]["iso"],
@@ -508,14 +520,21 @@ def get_daily_klines_csv(symbol: str, days: int = 4000) -> dict:
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
 
 @mcp.tool()
-def get_signals(timeframe: str = "1h") -> dict:
+def get_signals(timeframe: str = "1h", deadline_s: float = 45) -> dict:
     """Scan du wallet d'essai : signaux d'entree de la regle active sur l'univers de 39 tokens fiables.
     timeframe='1h' (regle baissiere) : RSI 14 h < 25 ET histogramme MACD en hausse ; renvoie le prix limite -1 %.
     timeframe='1d' (entree haussiere) : RSI 14 j entre 40 et 50, prix > EMA 200 j, stochastique 14 j < 30.
     Les tokens en erreur (debit, paire inexistante) sont listes a part, jamais silencieux."""
     out = []
     errors = []
+    _start_deadline(deadline_s)
+    incomplete = False
+    scanned = 0
     for sym in UNIVERSE:
+        if _deadline_left() <= 0:
+            incomplete = True
+            break
+        scanned += 1
         try:
             if timeframe == "1d":
                 c = _fetch_binance(sym, 260, interval="1d")
@@ -543,6 +562,7 @@ def get_signals(timeframe: str = "1h") -> dict:
             errors.append(f"{sym}: {str(e)[:60]}")
         time.sleep(0.15)
     return {"timeframe": timeframe, "signals": out, "errors": errors[:8],
+            "scanned": scanned, "incomplete": incomplete,
             "scanned": len(UNIVERSE)}
 
 @mcp.tool()
@@ -648,23 +668,32 @@ def get_fear_greed_history(days: int = 365) -> dict:
         return {"error": f"FNG indisponible : {str(e)[:150]}"}
 
 @mcp.tool()
-def get_indicators_batch(symbols: str, hours: int = 200) -> dict:
+def get_indicators_batch(symbols: str, hours: int = 200, deadline_s: float = 45) -> dict:
     """get_indicators pour une liste de symboles separes par des virgules, en un seul appel
     (portefeuille et liste de surveillance). Maximum 20 symboles."""
     out = {}
     errs = []
+    _start_deadline(deadline_s)
+    incomplete = False
+    scanned = 0
     for sym in [s.strip().upper() for s in symbols.split(",") if s.strip()][:20]:
+        if _deadline_left() <= 0:
+            incomplete = True
+            break
+        scanned += 1
         try:
             out[sym] = get_indicators(sym, hours)
         except Exception as e:
             errs.append(f"{sym}: {str(e)[:60]}")
         time.sleep(0.1)
-    return {"indicators": out, "errors": errs}
+    return {"indicators": out, "errors": errs, "scanned": scanned,
+            "incomplete": incomplete}
 
 
 @mcp.tool()
 def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
-                      universe: str = "", hours: int = 48, max_tokens: int = 6) -> dict:
+                      universe: str = "", hours: int = 48, max_tokens: int = 6,
+                      deadline_s: float = 45) -> dict:
     """Detecte les mouvements haussiers massifs avec explosion de volume sur l'univers.
     Retourne les tokens avec chg_24h >= min_chg_pct ET volume >= min_vol_ratio x moyenne 30j.
     universe par defaut = UNIVERSE (39 tokens). max_tokens limite le scan (6 par defaut, plafond validé 5-6 tokens par appel pour tenir dans le budget Render free tier),
@@ -673,7 +702,14 @@ def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
     movers = []
     skipped = []
+    _start_deadline(deadline_s)
+    incomplete = False
+    scanned = 0
     for sym in syms:
+        if _deadline_left() <= 0:
+            incomplete = True
+            break
+        scanned += 1
         try:
             c = _fetch(sym, max(hours, 200))
             closes = [x["c"] for x in c]
@@ -696,12 +732,12 @@ def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
     movers.sort(key=lambda x: x["chg_24h_pct"], reverse=True)
     return {"movers": movers, "count": len(movers),
             "criteria": {"min_chg_pct": min_chg_pct, "min_vol_ratio": min_vol_ratio},
-            "skipped": skipped[:8], "scanned": len(syms)}
+            "skipped": skipped[:8], "scanned": scanned, "incomplete": incomplete}
 
 
 @mcp.tool()
 def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int = 48,
-                    max_tokens: int = 6) -> dict:
+                    max_tokens: int = 6, deadline_s: float = 45) -> dict:
     """Detecte les explosions de volume seules (sans filtre de prix), ex. accumulation avant mouvement.
     Volume du jour >= min_vol_ratio x moyenne 30 jours precedents.
     max_tokens limite le scan (6 par defaut, plafond validé 5-6 tokens par appel pour tenir dans le budget Render free tier), recommande portefeuille ~13 tokens).
@@ -709,7 +745,14 @@ def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
     spikes = []
     skipped = []
+    _start_deadline(deadline_s)
+    incomplete = False
+    scanned = 0
     for sym in syms:
+        if _deadline_left() <= 0:
+            incomplete = True
+            break
+        scanned += 1
         try:
             c = _fetch(sym, max(hours, 200))
             vols = [x["v"] for x in c]
@@ -730,7 +773,7 @@ def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int
     spikes.sort(key=lambda x: x["vol_ratio"], reverse=True)
     return {"spikes": spikes, "count": len(spikes),
             "criteria": {"min_vol_ratio": min_vol_ratio},
-            "skipped": skipped[:8], "scanned": len(syms)}
+            "skipped": skipped[:8], "scanned": scanned, "incomplete": incomplete}
 
 
 # =====================================================================
